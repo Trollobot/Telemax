@@ -1047,6 +1047,8 @@ export function olderPostsFooter(fromTime: number, more: boolean, tz: string = p
   return more ? `📜 Выше — посты с ${dayRu(fromTime, tz)}. Ещё более ранние — кнопкой ниже.` : '📜 Это самые первые посты канала — более ранних нет.';
 }
 
+/** The line after a channel's first ten posts that carries «📜 Ещё 20 постов». */
+export const MORE_POSTS_PROMPT = '📜 Более ранние посты канала — кнопкой ниже.';
 export const NO_OLDER_POSTS_TEXT = '📜 Более ранних постов в канале нет.';
 export const OLDER_POSTS_FAILED_TEXT = '⚠️ Более ранние посты перенести не удалось (или удалось не все). Попробуйте ещё раз кнопкой ниже.';
 
@@ -1440,8 +1442,11 @@ export class ChatCatchUp {
       // Says why the topic starts mid-conversation — a 5 000-message chat needs ~4 hours in full.
       const oldest = (history[0] as MaxHistoryMessage).time;
       if (truncated) {
-        // A channel's line carries «📜 Ещё 20 постов» (loadOlder): truncated = it has older posts.
-        await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyLimitNotice(limit, isChannel), isChannel ? { replyMarkup: morePostsKeyboard(chatId, oldest) } : {});
+        // A channel with older posts (truncated) gets «📜 Ещё 20 постов» (loadOlder) — at the END of
+        // the fill, below its last post (sendPendingMoreButton): on the line itself it stood above
+        // posts still arriving, offering more before the first ten were in (user, 2026-12-04).
+        if (isChannel) await this.deps.chatMapStore.setMorePostsBefore(chatId, oldest);
+        await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyLimitNotice(limit, isChannel));
       } else if (cutByDays) {
         await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyDaysNotice(days));
       }
@@ -1458,7 +1463,20 @@ export class ChatCatchUp {
       await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyDaysNotice(days));
       await this.deps.chatMapStore.advanceHistoryCursor(chatId, floor);
     }
+    await this.sendPendingMoreButton(chatId, topicId);
     if (session === this.session) this.caughtUp.add(String(chatId));
+  }
+
+  /**
+   * After a channel's first fill — or the catch-up that finished a fill which broke off — the line
+   * with «📜 Ещё 20 постов» under its last post, once (ChatMapping.morePostsBefore). A failure throws
+   * like any send of the fill: the flag stays, the next catch-up sends it.
+   */
+  private async sendPendingMoreButton(chatId: unknown, topicId: number): Promise<void> {
+    const before = (await this.deps.chatMapStore.getByMaxChatId(chatId))?.morePostsBefore;
+    if (before == null) return;
+    await quietlyIf(quietHistoryEnabled(), () => sendTextPieces(this.deps.bot, this.deps.groupId, topicId, MORE_POSTS_PROMPT, { replyMarkup: morePostsKeyboard(chatId, before) }));
+    await this.deps.chatMapStore.setMorePostsBefore(chatId, undefined);
   }
 
   /**

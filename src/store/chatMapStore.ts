@@ -26,6 +26,10 @@ export interface ChatMapping {
   // outbound message opens the real dialog (client.sendToNewDialog) and rewrites this into a real
   // maxChatId. Until then maxChatId is a "pending:<userId>" sentinel.
   pendingUserId?: string;
+  // A channel's fill from scratch that has older posts: the MAX time of the oldest post it brought.
+  // Set before that fill, cleared once the «📜 Ещё 20 постов» line went out AFTER its last post —
+  // so a fill that breaks off and resumes still ends with the button, once.
+  morePostsBefore?: number;
 }
 
 /**
@@ -107,6 +111,7 @@ export class ChatMapStore {
     historyBackfillCursor?: string;
     banned?: boolean;
     pendingUserId?: string;
+    morePostsBefore?: number;
   }): Promise<void> {
     const normalized: ChatMapping = { ...mapping, maxChatId: String(mapping.maxChatId) };
     const all = await this.load();
@@ -134,6 +139,14 @@ export class ChatMapStore {
     const current = await this.getByMaxChatId(maxChatId);
     if (!current || current.telegramTopicId !== telegramTopicId || current.title === title) return;
     await this.upsert({ ...current, title });
+  }
+
+  /** Sets (a number) or clears (undefined) the pending «📜 Ещё 20 постов» line — see ChatMapping.morePostsBefore. Re-reads the entry, like setTitle. */
+  async setMorePostsBefore(maxChatId: unknown, before: number | undefined): Promise<void> {
+    const current = await this.getByMaxChatId(maxChatId);
+    if (!current || current.morePostsBefore === before) return;
+    const { morePostsBefore: _old, ...rest } = current;
+    await this.upsert(before === undefined ? rest : { ...rest, morePostsBefore: before });
   }
 
   /** Drops a mapping entirely — a topic recreate, a chat closed in MAX, a pending dialog rewritten. */

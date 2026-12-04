@@ -12,6 +12,7 @@ import {
   CHANNEL_MORE_POSTS,
   ChatCatchUp,
   MORE_POSTS_LABEL,
+  MORE_POSTS_PROMPT,
   MessageLinkStore,
   NO_OLDER_POSTS_TEXT,
   gaveUpStubText,
@@ -569,7 +570,7 @@ describe('a fill that breaks off and starts again', () => {
   const markupOf = (w: ReturnType<typeof fakeWorld>, text: string) =>
     (w.telegram.sendMessage.mock.calls.find((c) => c[1] === text)?.[2] as { reply_markup?: unknown } | undefined)?.reply_markup;
 
-  it('says «Здесь последние 10 постов канала» once, with the button, however many times it restarts', async () => {
+  it('says «Здесь последние 10 постов канала» once, and the button once, after the last post, however many times it restarts', async () => {
     await store.upsert({ maxChatId: '-5', telegramTopicId: 100, title: 'Канал', createdAt: 'x' });
     let failing = true;
     const w = fakeWorld(posts(12), (text) => {
@@ -585,10 +586,16 @@ describe('a fill that breaks off and starts again', () => {
     expect(w.sends.map((s) => s.text)).toEqual([note]);
     failing = false;
     await w.sync.ensureCaughtUp(-5);
-    expect(w.sends.map((s) => s.text)).toEqual([note, ...posts(12).slice(2).map((p) => p.text)]);
-    expect(markupOf(w, note)).toEqual(morePostsKeyboard(-5, 300));
+    expect(w.sends.map((s) => s.text)).toEqual([note, ...posts(12).slice(2).map((p) => p.text), MORE_POSTS_PROMPT]);
+    expect(markupOf(w, note)).toBeUndefined();
+    expect(markupOf(w, MORE_POSTS_PROMPT)).toEqual(morePostsKeyboard(-5, 300));
     expect((await store.getByMaxChatId(-5))?.historyBackfillCursor).toBe('1200');
+    expect((await store.getByMaxChatId(-5))?.morePostsBefore).toBeUndefined();
     expect(w.sync.isCaughtUp(-5)).toBe(true);
+    // A later catch-up does not bring the button again.
+    w.sync.markDirty(-5);
+    await w.sync.ensureCaughtUp(-5);
+    expect(w.sends.filter((s) => s.text === MORE_POSTS_PROMPT)).toHaveLength(1);
   });
 
   it('a channel no longer than the cap gets neither the line nor the button', async () => {
