@@ -7,6 +7,7 @@ import { reportBridgeError, resetErrorKey } from '../bridge/errorReporter.js';
 import { maskPhone } from '../bridge/status.js';
 import { isCertificateErrorMessage, MAX_CERT_PROBLEM_TEXT } from '../max/ca.js';
 import { getMaxProxy, MAX_PROXY_PROBLEM_TEXT } from '../max/proxy.js';
+import { sleptDuring } from '../bridge/sleepWatch.js';
 import { createLogger } from '../logger.js';
 
 const logger = createLogger('max-session');
@@ -620,7 +621,13 @@ export class MaxSessionController {
     reportBridgeError('max-up', '✅ Связь с MAX восстановлена.');
     // Counted on the telemetry server (not announced): one install's flaky line vs. MAX down for
     // everyone at once shows in how many installs report the same hour (asked for 2026-10-14).
-    if (startedAt != null) void this.deps.reportError?.({ kind: 'internal', step: 'max-down', error: outageReportText(Date.now() - startedAt, cause) });
+    // Not when the computer slept through it (a laptop with the Windows build): that is no outage of MAX.
+    if (startedAt == null) return;
+    if (sleptDuring(startedAt)) {
+      logger.info('MAX outage overlapped a sleep of the computer — not reported');
+      return;
+    }
+    void this.deps.reportError?.({ kind: 'internal', step: 'max-down', error: outageReportText(Date.now() - startedAt, cause) });
   }
 }
 

@@ -19,6 +19,7 @@ import { configureErrorReporter, reportBridgeError } from '../bridge/errorReport
 import { getAppVersion } from '../bridge/version.js';
 import { BUGREPORT_BOT_DESCRIPTION, isBugReportInboxEnabled } from '../bridge/bugReports.js';
 import { noteBoot, reportError } from '../bridge/telemetry.js';
+import { sleptDuring, startSleepWatch } from '../bridge/sleepWatch.js';
 import { createLogger } from '../logger.js';
 import { config } from './config.js';
 import { installQuietSends } from '../telegram/quiet.js';
@@ -382,6 +383,7 @@ function maxLoginKeyboard(): { reply_markup: { inline_keyboard: { text: string; 
 async function startServer(): Promise<void> {
   // Production only: `npm run dev` restarts on every save and would look like a restart loop.
   if (process.env.NODE_ENV === 'production') void noteBoot();
+  startSleepWatch();
   // --- MAX client wiring: the lifecycle events go to the controller, the rest is cache upkeep ---
   max.on('error', (err: Error) => logger.error('MAX client error:', err.message));
   // An undecodable frame on a live socket: diagnostic only, nothing waiting on the socket fails.
@@ -740,16 +742,18 @@ function watchPolling(bot_: Telegraf): void {
   setInterval(() => {
     if (pollInFlightSince == null || Date.now() - pollInFlightSince < POLL_STALL_MS) return;
     const stalledFor = Math.round((Date.now() - pollInFlightSince) / 1000);
+    // A poll that «hung» across a sleep of the computer is cut and relaunched all the same, but not reported.
+    const slept = sleptDuring(pollInFlightSince);
     pollInFlightSince = null;
     if (Date.now() - lastPollRelaunchAt < POLL_RESTALL_WINDOW_MS) {
       logger.error(`Telegram polling stalled again (${stalledFor}s without an answer) soon after a reconnect — restarting the bridge`);
-      void reportError({ kind: 'internal', step: 'telegram-poll-stall', error: new Error(`getUpdates hung ${stalledFor}s twice — restart`) });
+      if (!slept) void reportError({ kind: 'internal', step: 'telegram-poll-stall', error: new Error(`getUpdates hung ${stalledFor}s twice — restart`) });
       exitForRestart(1);
       return;
     }
     lastPollRelaunchAt = Date.now();
     logger.error(`Telegram polling stalled: getUpdates unanswered for ${stalledFor}s — cutting it and reconnecting`);
-    void reportError({ kind: 'internal', step: 'telegram-poll-stall', error: new Error(`getUpdates hung ${stalledFor}s — reconnected`) });
+    if (!slept) void reportError({ kind: 'internal', step: 'telegram-poll-stall', error: new Error(`getUpdates hung ${stalledFor}s — reconnected`) });
     try {
       bot_.stop('watchdog'); // aborts the hung request; that launch() then resolves quietly
     } catch {
