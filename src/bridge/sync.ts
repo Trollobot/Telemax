@@ -3628,7 +3628,12 @@ export function wireBridge({
         const existing = await chatMapStore.getByMaxChatId(chat.id);
         // Left before (/leavegroup flags it) or muted with /ban: joining by hand means «I want it» —
         // a fresh topic; the old one, if still there, stays as the archive it was.
+        // Either way the old topic's links go too (forgetChatLinks): left in place, they made the fresh
+        // topic's backfill take the channel's recent posts for «already in Telegram» and skip them all —
+        // a re-subscribed channel opened with its «Здесь последние 10 постов» line and nothing under it
+        // (live 2026-12-04). Edits and reactions now find the new topic's copies.
         if (existing?.banned) {
+          forgetChatLinks(chat.id);
           await chatMapStore.remove(chat.id);
           chatSync.markDirty(chat.id);
         } else if (existing) {
@@ -3636,6 +3641,7 @@ export function wireBridge({
             await bot.telegram.editForumTopic(targetGroupId, existing.telegramTopicId, { name: clampTopicTitle(name) });
           } catch (err) {
             if (isThreadNotFound(err)) {
+              forgetChatLinks(chat.id);
               await chatMapStore.remove(chat.id);
               chatSync.markDirty(chat.id);
             }
