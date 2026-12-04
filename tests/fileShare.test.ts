@@ -203,6 +203,17 @@ describe('big-file errors', () => {
     expect(humanError(new Error('Вложение в процессе обработки'))).toBe('Вложение в процессе обработки');
   });
 
+  it('the portable Windows build without big files is a known limit, not a report', async () => {
+    const { isReportableBigFileFailure } = await import('../src/bridge/bigFiles.js');
+    const { PORTABLE_NO_FILES_TEXT, NO_AUTO_UPDATE_TEXT } = await import('../src/bridge/fileShare.js');
+    expect(PORTABLE_NO_FILES_TEXT).toContain('в портативной версии для Windows большие файлы по ссылкам не работают');
+    expect(isReportableBigFileFailure('service', PORTABLE_NO_FILES_TEXT)).toBe(false);
+    // Every other cause of a silent files service is still reported, and so is any other step.
+    expect(isReportableBigFileFailure('service', NO_AUTO_UPDATE_TEXT)).toBe(true);
+    expect(isReportableBigFileFailure('service', 'закрыты порты 80 и 443.')).toBe(true);
+    expect(isReportableBigFileFailure('upload', PORTABLE_NO_FILES_TEXT)).toBe(true);
+  });
+
   it('never put a file name into an anonymous report', async () => {
     const { scrubError } = await import('../src/bridge/telemetry.js');
     const s = scrubError(new Error("ENOENT: no such file or directory, rename '/app/.data/files/items/x/Паспорт.pdf.part' -> '/app/.data/files/items/x/Паспорт.pdf'"));

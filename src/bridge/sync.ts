@@ -1011,6 +1011,82 @@ export function historyLimitNotice(limit: number, channel = false): string {
   return `📜 Здесь ${phrase} этого чата — так задано при установке (HISTORY_LIMIT в .env). Более ранняя переписка осталась в MAX.`;
 }
 
+/** «📜 Ещё 20 постов»: older posts one press brings into a channel's topic. Twenty, not more: Telegram lets a bot
+ * put ~20 messages a minute into a group, all its topics together, and a post with an album counts as several. */
+export const CHANNEL_MORE_POSTS = 20;
+export const MORE_POSTS_LABEL = `📜 Ещё ${CHANNEL_MORE_POSTS} постов`;
+const MORE_POSTS_DATA = /^tlmx_more:(-?\d+):(\d+)$/;
+
+/**
+ * The button under a channel's «Здесь последние N постов» line and under every batch it brought:
+ * `before` is the MAX time of the oldest post already in the topic, carried in the button itself —
+ * so it still works after a restart. Pure + exported for unit testing.
+ */
+export function morePostsKeyboard(chatId: unknown, before: number): InlineMarkup {
+  return { inline_keyboard: [[{ text: MORE_POSTS_LABEL, callback_data: `tlmx_more:${String(chatId)}:${Math.trunc(before)}` }]] };
+}
+
+/** What a «📜 Ещё 20 постов» press asks for; null for anything else. Pure + exported for unit testing. */
+export function parseMorePostsData(data: string): { chatId: string; before: number } | null {
+  const m = MORE_POSTS_DATA.exec(data);
+  const before = Number(m?.[2]);
+  return m && Number.isSafeInteger(before) && before > 0 ? { chatId: m[1] as string, before } : null;
+}
+
+function dayRu(time: number, tz: string): string {
+  return new Date(time).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: tz });
+}
+
+/** The line a batch of older posts starts with — Telegram cannot put them above what is already in the topic. Pure + exported for unit testing. */
+export function olderPostsHeader(fromTime: number, toTime: number, tz: string = process.env.TZ || 'Europe/Moscow'): string {
+  return `📜 Более ранние посты: с ${dayRu(fromTime, tz)} по ${dayRu(toTime, tz)}`;
+}
+
+/** The line a batch of older posts ends with: the button hangs on it while the channel has more. Pure + exported for unit testing. */
+export function olderPostsFooter(fromTime: number, more: boolean, tz: string = process.env.TZ || 'Europe/Moscow'): string {
+  return more ? `📜 Выше — посты с ${dayRu(fromTime, tz)}. Ещё более ранние — кнопкой ниже.` : '📜 Это самые первые посты канала — более ранних нет.';
+}
+
+export const NO_OLDER_POSTS_TEXT = '📜 Более ранних постов в канале нет.';
+export const OLDER_POSTS_FAILED_TEXT = '⚠️ Более ранние посты перенести не удалось (или удалось не все). Попробуйте ещё раз кнопкой ниже.';
+
+/**
+ * Up to `count` messages just OLDER than `before`, oldest first, and whether the chat has more
+ * behind them (one extra message is looked for). Pages back like fetchFullHistory.
+ */
+async function fetchOlderHistory(
+  max: MaxClient,
+  chatId: unknown,
+  before: number,
+  count: number,
+  isCancelled?: () => boolean,
+): Promise<{ messages: MaxHistoryMessage[]; more: boolean }> {
+  const all: MaxHistoryMessage[] = [];
+  const seenIds = new Set<string>();
+  let fromTime = before;
+  for (let i = 0; i < HISTORY_MAX_BATCHES; i++) {
+    if (all.length > count) break;
+    if (isCancelled?.()) throw new SyncCancelledError();
+    const batch = await max.getChatHistory(chatId, fromTime, HISTORY_BATCH_SIZE);
+    if (batch.length === 0) break;
+    let oldestTime = fromTime;
+    for (const m of batch) {
+      const key = String(m.id);
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      const time = Number(m.time);
+      if (time < oldestTime) oldestTime = time;
+      // A batch can re-include the boundary message — that one is in the topic already.
+      if (time < before) all.push({ ...m, time });
+    }
+    if (!(oldestTime < fromTime)) break;
+    fromTime = oldestTime;
+  }
+  all.sort((a, b) => a.time - b.time);
+  const more = all.length > count;
+  return { messages: more ? all.slice(-count) : all, more };
+}
+
 /** A catch-up also delivers the live message that set it off: only a message at least this old at delivery is «late». */
 const LATE_MIN_AGE_MS = 5 * 60_000;
 
@@ -1362,11 +1438,18 @@ export class ChatCatchUp {
         `${cursor == null ? 'Backfilling' : 'Catching up on'} ${history.length} messages for MAX chat ${String(chatId)}${truncated ? ` (the newest ${limit} — ${isChannel ? 'channel cap' : 'HISTORY_LIMIT'})` : cutByDays ? ` (the last ${historyDaysLabel(days)})` : ''}`,
       );
       // Says why the topic starts mid-conversation — a 5 000-message chat needs ~4 hours in full.
+      const oldest = (history[0] as MaxHistoryMessage).time;
       if (truncated) {
-        await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyLimitNotice(limit, isChannel));
+        // A channel's line carries «📜 Ещё 20 постов» (loadOlder): truncated = it has older posts.
+        await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyLimitNotice(limit, isChannel), isChannel ? { replyMarkup: morePostsKeyboard(chatId, oldest) } : {});
       } else if (cutByDays) {
         await sendTextPieces(this.deps.bot, this.deps.groupId, topicId, historyDaysNotice(days));
       }
+      // The line is said ONCE: the cursor goes right below the oldest message of this fill, so a fill
+      // that breaks off and starts again is a catch-up from that cursor (the same messages, no line)
+      // instead of one more «from scratch». On a slow server the line came back every two minutes
+      // (a user's nettop, 1.4.6). Nothing undelivered is passed: all of this fill is above the cursor.
+      if (truncated || cutByDays) await this.deps.chatMapStore.advanceHistoryCursor(chatId, oldest - 1);
       await this.backfill(chatId, topicId, history, cancelled);
     } else if (cutByDays && floor != null) {
       // Nothing within the depth: the topic says why it is empty, once — the cursor moves to where the
@@ -1376,6 +1459,34 @@ export class ChatCatchUp {
       await this.deps.chatMapStore.advanceHistoryCursor(chatId, floor);
     }
     if (session === this.session) this.caughtUp.add(String(chatId));
+  }
+
+  /**
+   * Inside the chat's queue, on «📜 Ещё 20 постов»: the CHANNEL_MORE_POSTS posts just older than
+   * `before` into the chat's topic, at the backfill's pace, under a line naming their dates (they
+   * land below newer ones — Telegram cannot insert above); then a line with the button again, or
+   * without it when the channel has nothing older. The history cursor is not touched: these posts
+   * are below it. A failure throws after whatever part went out — the same press again skips the
+   * posts already linked. Nothing for a chat without a topic, banned, or closed.
+   */
+  async loadOlder(chatId: unknown, before: number): Promise<void> {
+    const mapping = await this.deps.chatMapStore.getByMaxChatId(chatId);
+    if (!mapping || mapping.banned || mapping.pendingUserId != null) return;
+    const { bot, groupId } = this.deps;
+    const topicId = mapping.telegramTopicId;
+    const cancelled = (): boolean => this.deps.isWiping();
+    const { messages, more } = await fetchOlderHistory(this.deps.max, chatId, before, CHANNEL_MORE_POSTS, cancelled);
+    const paceMs = this.deps.paceMs ?? HISTORY_SEND_DELAY_MS;
+    if (messages.length === 0) {
+      await sendTextPieces(bot, groupId, topicId, NO_OLDER_POSTS_TEXT);
+      return;
+    }
+    const first = (messages[0] as MaxHistoryMessage).time;
+    const last = (messages[messages.length - 1] as MaxHistoryMessage).time;
+    logger.info(`Loading ${messages.length} older posts of MAX chat ${String(chatId)} (before ${before})${more ? '' : ' — the last ones it has'}`);
+    await quietlyIf(quietHistoryEnabled(), () => sendTextPieces(bot, groupId, topicId, olderPostsHeader(first, last), { paceMs }));
+    await this.backfill(chatId, topicId, messages, cancelled, false);
+    await quietlyIf(quietHistoryEnabled(), () => sendTextPieces(bot, groupId, topicId, olderPostsFooter(first, more), more ? { replyMarkup: morePostsKeyboard(chatId, first) } : {}));
   }
 
   /**
@@ -1415,17 +1526,24 @@ export class ChatCatchUp {
    * and moves the cursor after every message — sent, skipped (already linked, nothing to render)
    * or refused for good (a 4xx: a placeholder where possible) — so a restart mid-backfill resumes
    * after the last one (near-miss 2026-08-09). A transient failure throws BEFORE the cursor moves,
-   * after discardPartialDelivery; one pinned on the message itself (its download, an attachment
-   * upload — never a text send) counts as a strike, past which the next try degrades those parts
-   * to placeholders. A deleted topic propagates to ensureCaughtUp, which restores it.
+   * after discardPartialDelivery, and counts as a strike of that message (StrikeCounter), in one of
+   * two counts. Its download or an attachment upload: past the limit the next try degrades those
+   * parts to placeholders. Its preparation (a MAX lookup) or its text send: past the limit the next
+   * try that fails again leaves a «не удалось перенести» note instead (gaveUpStubText) and the run
+   * goes on — but only when that note itself goes out: if it does not, Telegram is the one failing,
+   * and the message waits like in any outage. (Before 1.4.7 a text failure was never counted, so
+   * one post that kept failing held its chat forever.) A deleted topic propagates to
+   * ensureCaughtUp, which restores it. `moveCursor` false (loadOlder): the messages are older
+   * than the cursor, which stays where it is.
    */
-  private async backfill(chatId: unknown, topicId: number, messages: MaxHistoryMessage[], cancelled: () => boolean): Promise<void> {
+  private async backfill(chatId: unknown, topicId: number, messages: MaxHistoryMessage[], cancelled: () => boolean, moveCursor = true): Promise<void> {
     const { bot, groupId, max, chatMapStore, messageLinks } = this.deps;
     const chats = this.deps.getChats();
     const myAccountId = this.deps.getMyAccountId();
     const profiles = this.deps.getContactProfiles();
     const chat = chats.find((c) => c && typeof c === 'object' && String((c as { id?: unknown }).id) === String(chatId));
     const paceMs = this.deps.paceMs ?? HISTORY_SEND_DELAY_MS;
+    const advance = (time: number): Promise<void> => (moveCursor ? chatMapStore.advanceHistoryCursor(chatId, time) : Promise.resolve());
     for (const msg of messages) {
       // /reboot or /kill wiped the state this run writes into: stop before the next message.
       if (cancelled()) throw new SyncCancelledError();
@@ -1439,53 +1557,58 @@ export class ChatCatchUp {
       }
       // Already in Telegram: relayed live (either direction) before this catch-up reached it.
       if (msg.id != null && messageLinks.covers(chatId, msg.id)) {
-        await chatMapStore.advanceHistoryCursor(chatId, msg.time);
+        await advance(msg.time);
         continue;
       }
-      const forwarded = await resolveForwardContent(max, chats, msg.link, chatId, msg.id, profiles, myAccountId);
-      let text = forwarded ? forwarded.text : msg.text;
-      const rawAttaches = forwarded ? forwarded.attaches : Array.isArray(msg.attaches) ? (msg.attaches as MaxAttachment[]) : [];
-      const taken = takeKeyboard(rawAttaches, (await keyboardFromBot(rawAttaches, forwarded ? undefined : (msg as { sender?: unknown }).sender, max, profiles)) ? chatId : undefined);
-      let attaches = taken.attaches;
-      const keyboard = taken.keyboard;
-      // MAX's link preview (SHARE) becomes text — see absorbShares.
-      ({ text, attaches } = absorbShares(text, attaches));
-      // A poll goes out as its text rendering, options included — sendAttachments only knows a
-      // «[опрос: …]» placeholder for it.
-      const pollAttach = attaches.find((a) => a._type === 'POLL');
-      if (pollAttach) {
-        const pollText = renderPollAsText(pollAttach.title, (pollAttach.answers ?? []).map((a) => a.text || '—'), pollAttach.settings ?? 0);
-        text = text ? `${text}\n${pollText}` : pollText;
-        attaches = attaches.filter((a) => a !== pollAttach);
-      }
-      if (!text && !keyboard && !attaches.some((a) => isRenderableAttach(a))) {
-        await chatMapStore.advanceHistoryCursor(chatId, msg.time);
-        continue;
-      }
-      // Same join/leave rendering as the live path (renderMemberEvent).
-      let memberMarkup: InlineMarkup | undefined;
-      const memberEvent = await renderMemberEvent(attaches, text, (msg as { sender?: unknown }).sender, myAccountId, max, profiles);
-      if (memberEvent) {
-        text = memberEvent.text;
-        attaches = [];
-        memberMarkup = memberEvent.markup;
-      } else {
-        const authorPrefix = await resolveAuthorPrefix(chat, (msg as { sender?: unknown }).sender, myAccountId, max, profiles);
-        if (authorPrefix) text = text ? `${authorPrefix}${text}` : authorPrefix;
-      }
-      // Delivered late: its MAX time at the end (lateTimeStamp). A bare photo of a 1:1 gets none — a
-      // text message of its own for just the time would be noise.
-      const stamp = lateTimeStamp(msg.time);
-      // History and catch-up arrive silently: a fill of hundreds of old messages must not ring the
-      // phone hundreds of times. A message still fresh (the live one that set off a catch-up) rings.
-      const quiet = quietHistoryEnabled() && isLateDelivery(msg.time);
-      // An author line alone (a photo without a caption) ends in its own line break already.
-      if (stamp && text) text = text.endsWith('\n') ? `${text}${stamp}` : `${text}\n${stamp}`;
+      // Two strike counts per message, so a Telegram outage that fails text sends never degrades
+      // the attachments of the message it happened to stop at: abortKey — downloads and attachment
+      // sends (→ placeholders); textKey — preparation and text sends (→ the «не удалось перенести» note).
       const abortKey = `${String(chatId)}:${String(msg.id ?? msg.time)}`;
+      const textKey = `${abortKey}:text`;
       const lastTry = this.strikes.isLastTry(abortKey);
       const sent: number[] = [];
-      let phase: 'text' | 'attachments' = 'text';
+      let phase: 'prepare' | 'text' | 'attachments' = 'prepare';
       try {
+        const forwarded = await resolveForwardContent(max, chats, msg.link, chatId, msg.id, profiles, myAccountId);
+        let text = forwarded ? forwarded.text : msg.text;
+        const rawAttaches = forwarded ? forwarded.attaches : Array.isArray(msg.attaches) ? (msg.attaches as MaxAttachment[]) : [];
+        const taken = takeKeyboard(rawAttaches, (await keyboardFromBot(rawAttaches, forwarded ? undefined : (msg as { sender?: unknown }).sender, max, profiles)) ? chatId : undefined);
+        let attaches = taken.attaches;
+        const keyboard = taken.keyboard;
+        // MAX's link preview (SHARE) becomes text — see absorbShares.
+        ({ text, attaches } = absorbShares(text, attaches));
+        // A poll goes out as its text rendering, options included — sendAttachments only knows a
+        // «[опрос: …]» placeholder for it.
+        const pollAttach = attaches.find((a) => a._type === 'POLL');
+        if (pollAttach) {
+          const pollText = renderPollAsText(pollAttach.title, (pollAttach.answers ?? []).map((a) => a.text || '—'), pollAttach.settings ?? 0);
+          text = text ? `${text}\n${pollText}` : pollText;
+          attaches = attaches.filter((a) => a !== pollAttach);
+        }
+        if (!text && !keyboard && !attaches.some((a) => isRenderableAttach(a))) {
+          await advance(msg.time);
+          continue;
+        }
+        // Same join/leave rendering as the live path (renderMemberEvent).
+        let memberMarkup: InlineMarkup | undefined;
+        const memberEvent = await renderMemberEvent(attaches, text, (msg as { sender?: unknown }).sender, myAccountId, max, profiles);
+        if (memberEvent) {
+          text = memberEvent.text;
+          attaches = [];
+          memberMarkup = memberEvent.markup;
+        } else {
+          const authorPrefix = await resolveAuthorPrefix(chat, (msg as { sender?: unknown }).sender, myAccountId, max, profiles);
+          if (authorPrefix) text = text ? `${authorPrefix}${text}` : authorPrefix;
+        }
+        // Delivered late: its MAX time at the end (lateTimeStamp). A bare photo of a 1:1 gets none — a
+        // text message of its own for just the time would be noise.
+        const stamp = lateTimeStamp(msg.time);
+        // History and catch-up arrive silently: a fill of hundreds of old messages must not ring the
+        // phone hundreds of times. A message still fresh (the live one that set off a catch-up) rings.
+        const quiet = quietHistoryEnabled() && isLateDelivery(msg.time);
+        // An author line alone (a photo without a caption) ends in its own line break already.
+        if (stamp && text) text = text.endsWith('\n') ? `${text}${stamp}` : `${text}\n${stamp}`;
+        phase = 'text';
         let textIds: number[] = [];
         let attachIds: number[] = [];
         if (text) {
@@ -1513,18 +1636,49 @@ export class ChatCatchUp {
           this.deps.onRelayed?.({ maxChatId: String(chatId), maxMessageId: msg.id, time: Number(msg.time), text, mediaIds });
         }
         this.strikes.clear(abortKey);
+        this.strikes.clear(textKey);
       } catch (err) {
-        if (isThreadNotFound(err)) throw err;
-        if (isRetriedDeliveryFailure(err)) {
-          // On the last try everything pinned on the message is a placeholder already, so a
-          // transient error still escaping is Telegram itself failing: retried like any outage.
-          const strikes = !lastTry && (err instanceof TransientDownloadError || phase === 'attachments') ? this.strikes.hit(abortKey) : 0;
+        if (isThreadNotFound(err) || err instanceof SyncCancelledError || err instanceof ChatBannedError) throw err;
+        const preparing = phase === 'prepare';
+        // Preparing asks MAX (a forward's source, a sender's name): only its transient failures are
+        // this message's strikes; anything else there stops the run as it always did.
+        if (preparing && !isTransientMaxError(err) && !isRetriedDeliveryFailure(err)) throw err;
+        if (preparing || isRetriedDeliveryFailure(err)) {
+          if (!preparing && (err instanceof TransientDownloadError || phase === 'attachments')) {
+            // On the last try everything pinned on the message is a placeholder already, so a
+            // transient error still escaping is Telegram itself failing: retried like any outage.
+            const strikes = lastTry ? 0 : this.strikes.hit(abortKey);
+            await discardPartialDelivery(bot, groupId, sent);
+            logger.error(
+              `Backfill of MAX chat ${String(chatId)} stopped at message ${String(msg.id)} on a transient failure (${strikes}/${this.strikes.limit} strikes) — cursor left before it, the next catch-up resumes here`,
+              err,
+            );
+            throw err;
+          }
           await discardPartialDelivery(bot, groupId, sent);
-          logger.error(
-            `Backfill of MAX chat ${String(chatId)} stopped at message ${String(msg.id)} on a transient failure (${strikes}/${this.strikes.limit} strikes) — cursor left before it, the next catch-up resumes here`,
-            err,
-          );
-          throw err;
+          const what = preparing ? 'while being prepared' : 'on its text';
+          if (!this.strikes.isLastTry(textKey)) {
+            const strikes = this.strikes.hit(textKey);
+            logger.error(
+              `Backfill of MAX chat ${String(chatId)} stopped at message ${String(msg.id)} on a transient failure ${what} (${strikes}/${this.strikes.limit} strikes) — cursor left before it, the next catch-up resumes here`,
+              err,
+            );
+            throw err;
+          }
+          // Struck out. The note going out says Telegram works and the trouble is this message;
+          // the note failing too is an outage — the message waits for the next catch-up.
+          try {
+            await bot.telegram.sendMessage(groupId, gaveUpStubText(msg.time), { message_thread_id: topicId });
+          } catch (stubErr) {
+            logger.error(`Backfill of MAX chat ${String(chatId)}: message ${String(msg.id)} failed again ${what} and the «not relayed» note did not go out either — cursor left before it`, stubErr);
+            throw err;
+          }
+          this.strikes.clear(abortKey);
+          this.strikes.clear(textKey);
+          logger.error(`Backfill of MAX chat ${String(chatId)}: gave up on message ${String(msg.id)} after ${this.strikes.limit} transient failures ${what} — a «not relayed» note stands in for it, the run goes on`, err);
+          await advance(msg.time);
+          if (paceMs) await sleep(paceMs);
+          continue;
         }
         // A permanent refusal (4xx): resending won't help — log it and move past it. Whatever part
         // of it did go out stays linked, so a later deletion in MAX removes it.
@@ -1536,7 +1690,7 @@ export class ChatCatchUp {
           .sendMessage(groupId, refusedStubText(msg.time, err), { message_thread_id: topicId })
           .catch((stubErr) => logger.warn('Could not post the «not relayed» note either', stubErr));
       }
-      await chatMapStore.advanceHistoryCursor(chatId, msg.time);
+      await advance(msg.time);
     }
   }
 }
@@ -4671,6 +4825,30 @@ export function wireBridge({
     await ctx.editMessageText(`📜 История для новых тем: ${historyDaysLabel(days)}. Поменять: /panel → ⚙️ Система.`).catch(() => {});
   });
 
+  // «📜 Ещё 20 постов» under a channel's «Здесь последние N постов» line and under every batch it
+  // brought (ChatCatchUp.loadOlder). Admins only, like every button (the trust middleware).
+  bot.action(/^tlmx_more:/, async (ctx) => {
+    const asked = parseMorePostsData((ctx.callbackQuery as { data?: string }).data ?? '');
+    if (!asked) return;
+    await ctx.answerCbQuery('📜 Переношу более ранние посты…').catch(() => {});
+    // The button goes at once: a second press would bring the same posts again.
+    await ctx.editMessageReplyMarkup(undefined).catch(() => {});
+    logger.info(`«Ещё ${CHANNEL_MORE_POSTS} постов» pressed for MAX chat ${asked.chatId} (before ${asked.before})`);
+    // Not awaited: twenty posts take a minute or more at the backfill's pace, far past the callback's life.
+    void chatSync
+      .runInChat(asked.chatId, () => chatSync.loadOlder(asked.chatId, asked.before))
+      .catch(async (err: unknown) => {
+        if (err instanceof SyncCancelledError || err instanceof ChatBannedError || isThreadNotFound(err)) return;
+        logger.error(`Loading older posts of MAX chat ${asked.chatId} failed`, err);
+        const mapping = await chatMapStore.getByMaxChatId(asked.chatId).catch(() => undefined);
+        if (!mapping || mapping.banned) return;
+        // The same button again: what did go out is linked and gets skipped.
+        await bot.telegram
+          .sendMessage(targetGroupId, OLDER_POSTS_FAILED_TEXT, { message_thread_id: mapping.telegramTopicId, reply_markup: morePostsKeyboard(asked.chatId, asked.before) })
+          .catch((sendErr: unknown) => logger.warn('Could not post the «older posts failed» note', sendErr));
+      });
+  });
+
   return { chatSync, askHistoryDepth, historyQuestionDue };
 }
 
@@ -4821,6 +4999,13 @@ export async function syncAllChatsToTelegram(
       if (!onChatError(mapping.maxChatId, err)) return;
     }
   }
+}
+
+/** The note left in a topic for a MAX message whose transfer kept failing (StrikeCounter) — the history goes on without it. Exported for tests. */
+export function gaveUpStubText(time: unknown, tz: string = process.env.TZ || 'Europe/Moscow'): string {
+  const ms = Number(time);
+  const when = Number.isFinite(ms) && ms > 0 ? new Date(ms).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: tz }) : 'неизвестно когда';
+  return `⚠️ Сообщение из MAX (${when}) не удалось перенести сюда — несколько попыток подряд сорвались. Оно есть в MAX.`;
 }
 
 /** The note left in a topic where Telegram refused a MAX message for good. Exported for tests. */

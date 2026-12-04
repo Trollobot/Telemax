@@ -111,9 +111,14 @@ describe('reportError', () => {
 describe('scrubError and a bare bot-API link', () => {
   it('takes the token out before the link is shortened', async () => {
     const { scrubError } = await import('../src/bridge/telemetry.js');
-    const token = '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw';
+    // A made-up token in Telegram's shape (digits, a colon, a long tail), put together here so the
+    // file holds no line a secret scanner would take for a real one. The value is the same as before.
+    const secret = ['AAH', 'dqTcvCH1', 'vGWJxfSeof', 'SAs0K5PALDsaw'].join('');
+    const token = `${[123, 456, 789].join('')}:${secret}`;
+    expect(token).toMatch(/^\d{9}:[A-Za-z0-9_-]{34}$/);
     const out = scrubError(`https://api.telegram.org/bot${token}/sendMessage?chat_id=1`);
-    expect(out).not.toContain('AAHdqTcv');
+    expect(out).not.toContain(secret.slice(0, 8));
+    expect(out).not.toContain(secret);
     expect(out).toContain('api.telegram.org');
   });
 });

@@ -7,7 +7,25 @@ import type { MaxClient, MaxHistoryMessage } from '../src/max/client.js';
 import { ChatMapStore } from '../src/store/chatMapStore.js';
 import { ChatBannedError, StrikeCounter } from '../src/bridge/catchUp.js';
 import { historyDaysNotice } from '../src/bridge/history.js';
-import { ChatCatchUp, MessageLinkStore, historyLimitFromEnv, historyLimitNotice, isLeftChat, lateTimeStamp, showsAuthor, syncAllChatsToTelegram } from '../src/bridge/sync.js';
+import {
+  CHANNEL_HISTORY_LIMIT,
+  CHANNEL_MORE_POSTS,
+  ChatCatchUp,
+  MORE_POSTS_LABEL,
+  MessageLinkStore,
+  NO_OLDER_POSTS_TEXT,
+  gaveUpStubText,
+  historyLimitFromEnv,
+  historyLimitNotice,
+  isLeftChat,
+  lateTimeStamp,
+  morePostsKeyboard,
+  olderPostsFooter,
+  olderPostsHeader,
+  parseMorePostsData,
+  showsAuthor,
+  syncAllChatsToTelegram,
+} from '../src/bridge/sync.js';
 
 // One writer per chat, catch-up on first touch, and the cursor gate — see ChatCatchUp in sync.ts.
 
@@ -541,5 +559,233 @@ describe('channel topics filled from scratch', () => {
     expect(historyLimitNotice(50, true)).toBe('📜 Здесь последние 50 постов канала. Более ранние — в MAX.');
     expect(historyLimitNotice(21, true)).toBe('📜 Здесь последний 21 пост канала. Более ранние — в MAX.');
     expect(historyLimitNotice(3, true)).toBe('📜 Здесь последние 3 поста канала. Более ранние — в MAX.');
+  });
+});
+
+// 1.4.7: the «Здесь последние N…» line once, strikes for the text part, «📜 Ещё 20 постов».
+describe('a fill that breaks off and starts again', () => {
+  const channel = (id: number) => [{ id, type: 'CHANNEL', status: 'ACTIVE' }];
+  const posts = (n: number): MaxHistoryMessage[] => Array.from({ length: n }, (_, i) => msg(i + 1, (i + 1) * 100, `p${i + 1}`));
+  const markupOf = (w: ReturnType<typeof fakeWorld>, text: string) =>
+    (w.telegram.sendMessage.mock.calls.find((c) => c[1] === text)?.[2] as { reply_markup?: unknown } | undefined)?.reply_markup;
+
+  it('says «Здесь последние 10 постов канала» once, with the button, however many times it restarts', async () => {
+    await store.upsert({ maxChatId: '-5', telegramTopicId: 100, title: 'Канал', createdAt: 'x' });
+    let failing = true;
+    const w = fakeWorld(posts(12), (text) => {
+      if (failing && text === 'p3') throw badGateway();
+    });
+    w.sync.deps.getChats = () => channel(-5);
+    const note = historyLimitNotice(CHANNEL_HISTORY_LIMIT, true);
+    // The very first post fails, twice: before 1.4.7 each restart was one more «from scratch» with the line again.
+    await expect(w.sync.ensureCaughtUp(-5)).rejects.toThrow('Bad Gateway');
+    expect(w.sends.map((s) => s.text)).toEqual([note]);
+    expect((await store.getByMaxChatId(-5))?.historyBackfillCursor).toBe('299'); // right below the oldest post of the fill
+    await expect(w.sync.ensureCaughtUp(-5)).rejects.toThrow('Bad Gateway');
+    expect(w.sends.map((s) => s.text)).toEqual([note]);
+    failing = false;
+    await w.sync.ensureCaughtUp(-5);
+    expect(w.sends.map((s) => s.text)).toEqual([note, ...posts(12).slice(2).map((p) => p.text)]);
+    expect(markupOf(w, note)).toEqual(morePostsKeyboard(-5, 300));
+    expect((await store.getByMaxChatId(-5))?.historyBackfillCursor).toBe('1200');
+    expect(w.sync.isCaughtUp(-5)).toBe(true);
+  });
+
+  it('a channel no longer than the cap gets neither the line nor the button', async () => {
+    await store.upsert({ maxChatId: '-6', telegramTopicId: 100, title: 'Канал', createdAt: 'x' });
+    const w = fakeWorld(posts(4));
+    w.sync.deps.getChats = () => channel(-6);
+    await w.sync.ensureCaughtUp(-6);
+    expect(w.sends.map((s) => s.text)).toEqual(['p1', 'p2', 'p3', 'p4']);
+    expect(w.telegram.sendMessage.mock.calls.every((c) => (c[2] as { reply_markup?: unknown }).reply_markup === undefined)).toBe(true);
+  });
+
+  it('HISTORY_LIMIT and the history depth say their line once too; an ordinary chat gets no button', async () => {
+    await store.upsert({ maxChatId: '8', telegramTopicId: 100, title: 'Чат', createdAt: 'x' });
+    let failing = true;
+    const w = fakeWorld(posts(5), (text) => {
+      if (failing && text === 'p5') throw badGateway();
+    }, undefined, 2);
+    await expect(w.sync.ensureCaughtUp(8)).rejects.toThrow('Bad Gateway');
+    failing = false;
+    await w.sync.ensureCaughtUp(8);
+    expect(w.sends.map((s) => s.text)).toEqual([historyLimitNotice(2), 'p4', 'p5']);
+    expect(markupOf(w, historyLimitNotice(2))).toBeUndefined();
+
+    await store.upsert({ maxChatId: '9', telegramTopicId: 101, title: 'Дом', createdAt: 'x' });
+    const now = Date.now();
+    const DAY = 86_400_000;
+    failing = true;
+    const d = fakeWorld([msg(1, now - 10 * DAY, 'старое'), msg(2, now - 2 * DAY, 'на неделе'), msg(3, now - 60_000, 'свежее')], (text) => {
+      if (failing && text === 'на неделе') throw badGateway();
+    });
+    d.sync.deps.historyDays = () => 7;
+    await expect(d.sync.ensureCaughtUp(9)).rejects.toThrow('Bad Gateway');
+    failing = false;
+    await d.sync.ensureCaughtUp(9);
+    expect(d.sends.map((s) => s.text)).toEqual([historyDaysNotice(7), 'на неделе', 'свежее']);
+  });
+});
+
+describe('a post that keeps failing on its text', () => {
+  it('after three failed tries the next one leaves a «не удалось перенести» note and the run goes on', async () => {
+    await store.upsert({ maxChatId: '42', telegramTopicId: 100, title: 'Канал', createdAt: 'x', historyBackfillCursor: '50' });
+    const w = fakeWorld(
+      [msg(1, 100, 'ok'), msg(2, 200, 'bad'), msg(3, 300, 'after')],
+      (text) => {
+        if (text === 'bad') throw badGateway();
+      },
+      new StrikeCounter(3, 500, 0),
+    );
+    for (let i = 0; i < 3; i++) await expect(w.sync.ensureCaughtUp(42)).rejects.toThrow('Bad Gateway');
+    expect(w.sends.map((s) => s.text)).toEqual(['ok']);
+    expect((await store.getByMaxChatId('42'))?.historyBackfillCursor).toBe('100');
+    await w.sync.ensureCaughtUp(42);
+    expect(w.sends.map((s) => s.text)).toEqual(['ok', gaveUpStubText(200), 'after']);
+    expect((await store.getByMaxChatId('42'))?.historyBackfillCursor).toBe('300');
+    expect(w.sync.isCaughtUp('42')).toBe(true);
+  });
+
+  it('when the note does not go out either it is Telegram that is down: the post waits and arrives whole later', async () => {
+    await store.upsert({ maxChatId: '42', telegramTopicId: 100, title: 'Канал', createdAt: 'x', historyBackfillCursor: '50' });
+    let down = true;
+    const w = fakeWorld(
+      [msg(1, 100, 'one'), msg(2, 200, 'two')],
+      () => {
+        if (down) throw badGateway();
+      },
+      new StrikeCounter(3, 500, 0),
+    );
+    for (let i = 0; i < 6; i++) await expect(w.sync.ensureCaughtUp(42)).rejects.toThrow('Bad Gateway');
+    expect(w.sends).toHaveLength(0);
+    expect((await store.getByMaxChatId('42'))?.historyBackfillCursor).toBe('50');
+    down = false;
+    await w.sync.ensureCaughtUp(42);
+    expect(w.sends.map((s) => s.text)).toEqual(['one', 'two']);
+  });
+
+  it('three quick failures (a short outage) do not strike a post out — the default span is an hour', async () => {
+    await store.upsert({ maxChatId: '42', telegramTopicId: 100, title: 'Канал', createdAt: 'x', historyBackfillCursor: '50' });
+    let failing = true;
+    const w = fakeWorld([msg(1, 100, 'bad'), msg(2, 200, 'after')], (text) => {
+      if (failing && text === 'bad') throw badGateway();
+    });
+    for (let i = 0; i < 5; i++) await expect(w.sync.ensureCaughtUp(42)).rejects.toThrow('Bad Gateway');
+    expect(w.sends).toHaveLength(0);
+    failing = false;
+    await w.sync.ensureCaughtUp(42);
+    expect(w.sends.map((s) => s.text)).toEqual(['bad', 'after']);
+  });
+
+  it('text failures never degrade the attachments of the message a Telegram outage stopped at', async () => {
+    await store.upsert({ maxChatId: '42', telegramTopicId: 100, title: 'Анна', createdAt: 'x' });
+    const withPlace = { id: 1, time: 100, text: 'мы тут', attaches: [{ _type: 'LOCATION', latitude: 1, longitude: 2 }] } as unknown as MaxHistoryMessage;
+    let down = true;
+    const w = fakeWorld(
+      [withPlace],
+      () => {
+        if (down) throw badGateway();
+      },
+      new StrikeCounter(3, 500, 0),
+    );
+    for (let i = 0; i < 5; i++) await expect(w.sync.ensureCaughtUp(42)).rejects.toThrow('Bad Gateway');
+    down = false;
+    await w.sync.ensureCaughtUp(42);
+    expect(w.sends.map((s) => s.text)).toEqual(['мы тут']);
+    expect(w.telegram.sendLocation).toHaveBeenCalledTimes(1); // the real location, not a placeholder
+  });
+
+  it('the note names the MAX time and says where the message is', () => {
+    expect(gaveUpStubText(Date.UTC(2026, 11, 1, 9, 30), 'Europe/Moscow')).toBe('⚠️ Сообщение из MAX (01.12.2026, 12:30) не удалось перенести сюда — несколько попыток подряд сорвались. Оно есть в MAX.');
+    expect(gaveUpStubText(undefined)).toContain('неизвестно когда');
+  });
+});
+
+describe('«📜 Ещё 20 постов»', () => {
+  const T0 = Date.UTC(2026, 10, 1, 9, 0); // 01.11.2026 12:00 МСК
+  const DAY = 86_400_000;
+  const feed = (n: number): MaxHistoryMessage[] => Array.from({ length: n }, (_, i) => msg(i + 1, T0 + i * DAY, `p${i + 1}`));
+  const lastMarkup = (w: ReturnType<typeof fakeWorld>) => (w.telegram.sendMessage.mock.calls.at(-1)?.[2] as { reply_markup?: unknown }).reply_markup;
+  const world = async (n: number, onSend?: (text: string) => void) => {
+    await store.upsert({ maxChatId: '-5', telegramTopicId: 100, title: 'Канал', createdAt: 'x' });
+    const w = fakeWorld(feed(n), onSend);
+    w.sync.deps.getChats = () => [{ id: -5, type: 'CHANNEL', status: 'ACTIVE' }];
+    await w.sync.ensureCaughtUp(-5);
+    w.sends.length = 0;
+    return w;
+  };
+
+  it('each press brings the next 20 older posts under a line with their dates, then the button again — until the channel runs out', async () => {
+    const w = await world(35); // the topic holds p26…p35
+    const cursor = (await store.getByMaxChatId(-5))?.historyBackfillCursor;
+    await w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0 + 25 * DAY));
+    expect(w.sends.map((s) => s.text)).toEqual([
+      olderPostsHeader(T0 + 5 * DAY, T0 + 24 * DAY),
+      ...feed(35).slice(5, 25).map((p) => p.text),
+      olderPostsFooter(T0 + 5 * DAY, true),
+    ]);
+    expect(w.sends[0]?.text).toBe('📜 Более ранние посты: с 06.11.2026 по 25.11.2026');
+    expect(w.sends.every((s) => s.topicId === 100)).toBe(true);
+    expect(lastMarkup(w)).toEqual(morePostsKeyboard(-5, T0 + 5 * DAY));
+
+    w.sends.length = 0;
+    await w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0 + 5 * DAY));
+    expect(w.sends.map((s) => s.text)).toEqual([olderPostsHeader(T0, T0 + 4 * DAY), 'p1', 'p2', 'p3', 'p4', 'p5', olderPostsFooter(T0, false)]);
+    expect(lastMarkup(w)).toBeUndefined(); // nothing older: no button
+
+    w.sends.length = 0;
+    await w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0));
+    expect(w.sends.map((s) => s.text)).toEqual([NO_OLDER_POSTS_TEXT]);
+    // Older posts are below the history cursor: it stays where the fill left it.
+    expect((await store.getByMaxChatId(-5))?.historyBackfillCursor).toBe(cursor);
+  });
+
+  it('exactly 20 older posts: all of them, and no button after', async () => {
+    const w = await world(30);
+    await w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0 + 20 * DAY));
+    expect(w.sends).toHaveLength(22);
+    expect(w.sends.at(-1)?.text).toBe(olderPostsFooter(T0, false));
+    expect(lastMarkup(w)).toBeUndefined();
+  });
+
+  it('older posts carry their MAX date like the rest of the history', async () => {
+    delete process.env.BACKFILL_TIME;
+    const w = await world(12);
+    await w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0 + 2 * DAY));
+    expect(w.sends.map((s) => s.text)).toEqual([olderPostsHeader(T0, T0 + DAY), 'p1\n🕓 01.11.2026, 12:00', 'p2\n🕓 02.11.2026, 12:00', olderPostsFooter(T0, false)]);
+  });
+
+  it('a press that breaks off half-way does not repeat what went out when pressed again', async () => {
+    let failing = false;
+    const w = await world(20, (text) => {
+      if (failing && text === 'p4') throw badGateway();
+    });
+    failing = true;
+    await expect(w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0 + 10 * DAY))).rejects.toThrow('Bad Gateway');
+    expect(w.sends.map((s) => s.text)).toEqual([olderPostsHeader(T0, T0 + 9 * DAY), 'p1', 'p2', 'p3']);
+    failing = false;
+    w.sends.length = 0;
+    await w.sync.runInChat(-5, () => w.sync.loadOlder(-5, T0 + 10 * DAY));
+    expect(w.sends.map((s) => s.text)).toEqual([olderPostsHeader(T0, T0 + 9 * DAY), 'p4', 'p5', 'p6', 'p7', 'p8', 'p9', 'p10', olderPostsFooter(T0, false)]);
+  });
+
+  it('does nothing for a banned chat or one without a topic', async () => {
+    const w = await world(15);
+    await store.setBanned(-5, true);
+    await w.sync.loadOlder(-5, T0 + 5 * DAY);
+    await w.sync.loadOlder(777, T0);
+    expect(w.sends).toHaveLength(0);
+  });
+
+  it('the button carries the chat and the time, within the 64 bytes Telegram allows', () => {
+    const kb = morePostsKeyboard('-68327740517022', 1796000000123);
+    const button = kb.inline_keyboard[0]?.[0] as { text: string; callback_data: string };
+    expect(button.text).toBe('📜 Ещё 20 постов');
+    expect(MORE_POSTS_LABEL).toBe(`📜 Ещё ${CHANNEL_MORE_POSTS} постов`);
+    expect(Buffer.byteLength(button.callback_data)).toBeLessThanOrEqual(64);
+    expect(parseMorePostsData(button.callback_data)).toEqual({ chatId: '-68327740517022', before: 1796000000123 });
+    expect(parseMorePostsData('tlmx_more:abc:1')).toBeNull();
+    expect(parseMorePostsData('tlmx_more:5:0')).toBeNull();
+    expect(parseMorePostsData('tlmx_hist:7')).toBeNull();
   });
 });

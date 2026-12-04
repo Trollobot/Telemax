@@ -7,7 +7,7 @@ import type { MaxClient } from '../max/client.js';
 import { maxFetchBig } from '../max/ca.js';
 import { createLogger } from '../logger.js';
 import { getMaxFileUrl, describeAttachment, NO_LINK_WHY, placeholderText, type DownloadContext, type MaxAttachment } from './attachments.js';
-import { FileShare, MAX_FILE_LIMIT, nodeReadable, type UploadTicket } from './fileShare.js';
+import { FileShare, MAX_FILE_LIMIT, nodeReadable, PORTABLE_NO_FILES_TEXT, type UploadTicket } from './fileShare.js';
 import { formatBytes } from './status.js';
 import { uploadFileFromDiskToMax } from './upload.js';
 import { isTransientHttpStatus, isTransientNetworkError, TransientDownloadError } from './transient.js';
@@ -31,8 +31,18 @@ export function humanError(err: unknown): string {
   return msg;
 }
 
+/**
+ * Whether a big-file failure is worth an anonymous report. The portable Windows build has no files
+ * service by design (PORTABLE_NO_FILES_TEXT) — a known limit the user is told about, not an error;
+ * its reports were only noise (1.4.6). Exported for tests.
+ */
+export function isReportableBigFileFailure(step: string, error: unknown): boolean {
+  return !(step === 'service' && error === PORTABLE_NO_FILES_TEXT);
+}
+
 /** Big-file failures reach the maintainer too (anonymous and scrubbed — see telemetry.ts reportError). */
 function report(step: string, error: unknown): void {
+  if (!isReportableBigFileFailure(step, error)) return;
   void reportError({ kind: 'internal', step: `big-file: ${step}`, error });
 }
 
