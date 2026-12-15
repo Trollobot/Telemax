@@ -49,5 +49,5 @@
 - [Первый пост на Хабре (август 2026)](https://habr.com/ru/posts/1070812/)
 - [Статья на Хабре: бан на GitHub и что изменилось за месяц](https://habr.com/ru/articles/1092754/)
 - [Статья на vc.ru](https://vc.ru/id973711/3179706-telemax-integratsiya-max-i-telegram)
-- [Обратная связь: баги, идеи, вопросы по установке — бот @TelemaxSvv_bot](https://t.me/TelemaxSvv_bot), ответ приходит в Telegram
+- [Обратная связь: баги, идеи, вопросы по установке — бот @TelemaxSvv_bot](https://t.me/TelemaxSvv_bot?start=ai), ответ приходит в Telegram
 - [Открытая статистика посещений сайта](https://telemax.svnest.ru/stats/)
