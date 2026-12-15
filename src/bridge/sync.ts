@@ -6,7 +6,7 @@ import { Markup, type Context, type Telegraf } from 'telegraf';
 import type { ChatAction, Message, TelegramEmoji } from 'telegraf/types';
 import { CONTACT_FLAG_ADDED, isAddedContact, type MaxClient, type MaxContactInfo, type MaxLinkChat, type MaxMessageEvent, type MaxHistoryMessage } from '../max/client.js';
 import { OPCODES, formatOpcode } from '../max/opcodes.js';
-import { resolveContactDisplayName, resolveChatName, isFallbackTitle, type ContactProfile } from '../max/names.js';
+import { resolveContactDisplayName, resolveChatName, isFallbackTitle, looksLikeDialog, type ContactProfile } from '../max/names.js';
 import { cursorToMs, type ChatMapStore } from '../store/chatMapStore.js';
 import type { SettingsStore } from '../store/settingsStore.js';
 import { DEFAULT_HISTORY_DAYS, HISTORY_DAY_CHOICES, historyChoiceKeyboard, historyDaysLabel, historyDaysNotice, historyQuestionText } from './history.js';
@@ -1046,6 +1046,10 @@ export function olderPostsHeader(fromTime: number, toTime: number, tz: string = 
 export function olderPostsFooter(fromTime: number, more: boolean, tz: string = process.env.TZ || 'Europe/Moscow'): string {
   return more ? `📜 Выше — посты с ${dayRu(fromTime, tz)}. Ещё более ранние — кнопкой ниже.` : '📜 Это самые первые посты канала — более ранних нет.';
 }
+
+/** /rename with no name in a 1:1 topic that carries the MAX name anyway. */
+export const RENAME_DIALOG_USAGE =
+  'Это личный чат: /rename <название> — своё имя темы в ТГ (в Макс оно не меняется, мост его больше не трогает). /rename без названия — вернуть имя из Макс.';
 
 /** The line after a channel's first ten posts that carries «📜 Ещё 20 постов». */
 export const MORE_POSTS_PROMPT = '📜 Более ранние посты канала — кнопкой ниже.';
@@ -2655,7 +2659,7 @@ export function wireBridge({
     // "MAX chat <id>" fallback (the CONTROL 'new' push creates the topic before the chat is cached).
     if (chat.lastReactedMessageId == null || !chat.lastReaction) {
       const mapping = await chatMapStore.getByMaxChatId(chat.id);
-      if (!mapping) return;
+      if (!mapping || mapping.customTitle) return; // a name the owner chose stays
       const name = clampTopicTitle(resolveChatName(rawChat, getMyAccountId(), getContactProfiles()));
       if (!name || name === mapping.title || isFallbackTitle(name)) return;
       await bot.telegram
@@ -3281,12 +3285,21 @@ export function wireBridge({
    * conversation for the person on the other end — its confirmation must name them.
    */
   function describeTopicChat(maxChatId: string): { isDialog: boolean; name: string } {
+    // «Начать чат» with a fresh contact: no MAX chat yet, only the contact's id.
+    const pending = /^pending:(\d+)$/.exec(maxChatId);
+    if (pending) {
+      const id = Number(pending[1]);
+      return { isDialog: true, name: resolveContactDisplayName(id, getContactProfiles().get(id)) };
+    }
     const { chat, otherId, profile } = resolveDialogContact(maxChatId);
-    const participants = chat?.participants ? Object.keys(chat.participants).length : undefined;
+    const participantIds = chat?.participants ? Object.keys(chat.participants).map(Number) : [];
     // A real MAX GROUP can have two members: trust the declared type, and fall back to the
     // participant count only for a chat not in the cache yet (an unknown 2-person chat counts as
-    // a dialog — that only ever adds a warning, never removes one).
-    const isDialog = chat?.type === 'DIALOG' || (chat?.type == null && participants === 2);
+    // a dialog — that only ever adds a warning, never removes one). A 1:1 MAX returns as a
+    // title-less 'CHAT' (looksLikeDialog, the rule its topic name follows) is a dialog too: taken
+    // for a group, /rename went through in some 1:1 topics and not in others (discussion #6).
+    const isDialog =
+      (chat != null && looksLikeDialog(chat, participantIds, getMyAccountId())) || (chat != null && chat.type == null && participantIds.length === 2);
     const name = isDialog && otherId != null ? resolveContactDisplayName(otherId, profile) : chat?.title || 'этот чат';
     return { isDialog, name };
   }
@@ -3353,7 +3366,7 @@ export function wireBridge({
 • Голоса за опрос из MAX не отражаются в виджете Telegram — актуальный счёт через /poll в ответ на опрос.
 • Голоса в анонимных опросах и в опросах, созданных здесь, в Telegram, в MAX не передаются — голосуйте в MAX.
 
-🐞 Нашли баг или есть вопрос? Пишите: https://t.me/${BUGREPORT_BOT_HANDLE}
+🐞 Нашли баг или есть вопрос? Пишите: https://t.me/${BUGREPORT_BOT_HANDLE}?start=help
 
 💛 Поддержать проект — /donate`;
   }
@@ -3597,7 +3610,9 @@ export function wireBridge({
         // would reuse the stale fallback title).
         if (!created) {
           try {
-            await bot.telegram.editForumTopic(targetGroupId, finalTopicId, { name });
+            // The probe renames: a topic the owner named themselves keeps that name.
+            const mine = await chatMapStore.getByMaxChatId(chatId);
+            await bot.telegram.editForumTopic(targetGroupId, finalTopicId, { name: mine?.customTitle && mine.title ? mine.title : name });
           } catch (err) {
             if (isThreadNotFound(err)) {
               await chatMapStore.remove(chatId);
@@ -3656,7 +3671,8 @@ export function wireBridge({
           chatSync.markDirty(chat.id);
         } else if (existing) {
           try {
-            await bot.telegram.editForumTopic(targetGroupId, existing.telegramTopicId, { name: clampTopicTitle(name) });
+            const keep = existing.customTitle && existing.title ? existing.title : undefined; // the owner's name stays
+            await bot.telegram.editForumTopic(targetGroupId, existing.telegramTopicId, { name: keep ?? clampTopicTitle(name) });
           } catch (err) {
             if (isThreadNotFound(err)) {
               forgetChatLinks(chat.id);
@@ -4044,15 +4060,45 @@ export function wireBridge({
     if (!topicId) return;
     const mapping = await chatMapStore.getByTopicId(topicId);
     if (!mapping) return;
-    if (await refuseInDialog(mapping.maxChatId, topicId, '/rename')) return;
     const title = (ctx as unknown as { payload?: string }).payload?.trim();
+    // A 1:1 has no name in MAX to change: /rename names the topic here and the bridge keeps that
+    // name (ChatMapping.customTitle); with no name it hands the topic back to the MAX one.
+    const topicChat = describeTopicChat(mapping.maxChatId);
+    if (topicChat.isDialog) {
+      const name = clampTopicTitle(title || topicChat.name);
+      if (!name) return;
+      if (!title && !mapping.customTitle) {
+        await bot.telegram.sendMessage(targetGroupId, RENAME_DIALOG_USAGE, { message_thread_id: topicId });
+        return;
+      }
+      try {
+        await bot.telegram.editForumTopic(targetGroupId, topicId, { name });
+      } catch (err) {
+        if (!/TOPIC_NOT_MODIFIED/i.test(String((err as { response?: { description?: string } })?.response?.description ?? err))) {
+          logger.error('Failed to rename a 1:1 topic', err);
+          await bot.telegram.sendMessage(targetGroupId, 'Не удалось переименовать тему.', { message_thread_id: topicId });
+          return;
+        }
+      }
+      await chatMapStore.setCustomTitle(mapping.maxChatId, topicId, name, !!title);
+      await bot.telegram.sendMessage(
+        targetGroupId,
+        title
+          ? `✏️ Тема теперь «${name}» — так она и останется. В Макс имя контакта не меняется. Вернуть имя из Макс: /rename без названия.`
+          : `✏️ Вернул имя из Макс: «${name}».`,
+        { message_thread_id: topicId },
+      );
+      return;
+    }
     if (!title) {
       await bot.telegram.sendMessage(targetGroupId, 'Использование: /rename <новое название>', { message_thread_id: topicId });
       return;
     }
     try {
       await max.updateChatInfo(mapping.maxChatId, { title });
-      await chatMapStore.setTitle(mapping.maxChatId, topicId, title); // title only — see setTitle
+      // The group's own name again: later renames in MAX reach the topic (a name set by hand in
+      // Telegram is dropped — the owner just picked this one).
+      await chatMapStore.setCustomTitle(mapping.maxChatId, topicId, title, false);
       await bot.telegram.editForumTopic(targetGroupId, topicId, { name: title }).catch(() => undefined);
       // Confirmed live 2026-08-10: MAX sometimes silently keeps the old title despite an OK —
       // so this says what we asked for, not what MAX applied.
@@ -4432,6 +4478,18 @@ export function wireBridge({
     // Forum service messages carry no user content — and the forum_topic_created right after
     // "Начать чат" would trip the pending-dialog first-message hint.
     const svc = ctx.message as unknown as Record<string, unknown>;
+    // The owner renamed the topic by hand: that name stays — before, the next sync or incoming
+    // message put the MAX name back (discussion #6). The bridge's own renames bring no such message.
+    const editedName = (svc.forum_topic_edited as { name?: string } | undefined)?.name?.trim();
+    if (editedName && !ctx.message.from?.is_bot && editedName !== mapping.title) {
+      await chatMapStore.setCustomTitle(mapping.maxChatId, topicId, editedName, true);
+      logger.info(`Topic ${topicId} renamed by hand to "${editedName}" — kept, no MAX names over it`);
+      const back = describeTopicChat(mapping.maxChatId).isDialog ? 'Вернуть имя из Макс: /rename без названия.' : 'Вернуть имя группы из Макс: /rename <название>.';
+      await bot.telegram
+        .sendMessage(targetGroupId, `✏️ Запомнил имя темы «${editedName}» — мост больше не будет его менять. ${back}`, { message_thread_id: topicId, disable_notification: true })
+        .catch((err) => logger.error('Failed to confirm a hand-made topic name', err));
+      return;
+    }
     if (svc.forum_topic_created || svc.forum_topic_edited || svc.forum_topic_closed || svc.forum_topic_reopened) return;
 
     const forwardPrefix = describeForwardOrigin((ctx.message as { forward_origin?: TelegramForwardOrigin }).forward_origin);
@@ -4520,6 +4578,7 @@ export function wireBridge({
             telegramTopicId: topicId,
             title: mapping.title,
             createdAt: mapping.createdAt,
+            ...(mapping.customTitle ? { customTitle: true } : {}),
           });
           // The dialog was born with this very message — no older history to catch up.
           chatSync.markCaughtUp(opened.chatId);

@@ -88,7 +88,8 @@ export function withTopicLock<T>(key: string, fn: () => Promise<T>): Promise<T> 
  * Finds the Telegram forum topic for a MAX chat, creating one on first contact. An existing topic
  * whose resolved display name changed (a better name via CONTACT_INFO, a contact renamed) is
  * renamed in place — but never to a generic fallback («MAX ID n», «CHAT n», see isFallbackTitle),
- * which is what a full resync passes while contact profiles are still unknown.
+ * which is what a full resync passes while contact profiles are still unknown — and never a topic
+ * whose name the owner chose (ChatMapping.customTitle).
  */
 export function ensureTopicForMaxChat(
   bot: Telegraf,
@@ -109,7 +110,7 @@ async function ensureTopicUnlocked(
 ): Promise<EnsuredTopic> {
   const existing = await chatMapStore.getByMaxChatId(maxChatId);
   if (existing) {
-    if (title && title !== existing.title && !isFallbackTitle(title)) {
+    if (title && title !== existing.title && !isFallbackTitle(title) && !existing.customTitle) {
       try {
         await bot.telegram.editForumTopic(groupId, existing.telegramTopicId, { name: title });
         await chatMapStore.setTitle(maxChatId, existing.telegramTopicId, title); // title only — see setTitle

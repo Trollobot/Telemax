@@ -38,6 +38,47 @@ export function isCommandNotReport(text: string | undefined): boolean {
   return !!text && /^\/[A-Za-z]/.test(text.trim()) && !text.trim().startsWith('/start');
 }
 
+/** Where a reporter came from: the label in a `t.me/${BUGREPORT_BOT_HANDLE}?start=<label>` link, shown in
+ * their topic's header («Пришёл: сайт»). Every link to the bot carries one (site, guide, news, README,
+ * /help, the Windows README, other bridges' redirect) — a reporter who wrote only «Установить
+ * приложение» (2026-12-06) left no clue which page sent them. */
+export const REPORT_SOURCES: Readonly<Record<string, string>> = {
+  site: 'сайт',
+  guide: 'инструкция на сайте',
+  news: 'новости на сайте',
+  readme: 'README на GitHub',
+  ai: 'llms.txt (ИИ-ассистент)',
+  help: '/help в мосту',
+  portable: 'README Windows-версии',
+  bridge: 'ответ чужого моста',
+};
+
+/** The label of a `/start <label>` message: Telegram's deep-link payload alphabet, at most 64 chars;
+ * anything else is no label. Exported for tests. */
+export function startSource(text: string | undefined): string | undefined {
+  const m = /^\/start(?:@\w+)?\s+([A-Za-z0-9_-]{1,64})\s*$/.exec(text?.trim() ?? '');
+  return m?.[1];
+}
+
+/** How a label reads in the header: a known one in words, an unknown one as is. Exported for tests. */
+export function sourceLabel(source: string): string {
+  return REPORT_SOURCES[source] ?? source;
+}
+
+/** The reporter blocked the feedback bot (or deleted the chat with it): a reply can never reach them. */
+export function isBlockedByUser(err: unknown): boolean {
+  const e = err as { response?: { error_code?: number; description?: string }; description?: string; message?: string };
+  const text = e?.response?.description ?? e?.description ?? e?.message ?? '';
+  return /bot was blocked by the user|user is deactivated/i.test(text);
+}
+
+export const REPLY_BLOCKED_WARNING = '⚠️ Репортёр заблокировал бота — ответ не дойдёт.';
+export const REPLY_FAILED_WARNING = '⚠️ Не удалось доставить ответ (возможно, репортёр остановил бота).';
+
+// Labels seen on /start, waiting for the reporter's first real message (which opens the topic).
+// In memory: a restart in between only loses the «Пришёл:» line.
+const PENDING_SOURCES_MAX = 1000;
+
 // Keep an open DM from flooding the maintainer's group: at most RATE_LIMIT messages per
 // window per reporter. In-memory only — a restart resets it, which is fine.
 const RATE_LIMIT = 5;
@@ -63,6 +104,7 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
   const { bot, targetGroupId, enabled } = deps;
   const store = deps.store ?? new BugReportStore();
   const recent = new Map<number, number[]>(); // reporterChatId -> recent message timestamps
+  const pendingSources = new Map<number, string>(); // reporterChatId -> /start label
 
   function rateLimited(chatId: number): boolean {
     const now = Date.now();
@@ -92,7 +134,15 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
     const topic = await bot.telegram.createForumTopic(targetGroupId, title);
     await store.upsert({ reporterChatId, topicId: topic.message_thread_id, username, name, createdAt: new Date().toISOString() });
     // Header so the maintainer knows who's on the other end even if the topic gets renamed.
-    const header = ['🐞 Баг-репорт', `От: ${name}`, username ? `@${username}` : null, `ID: ${reporterChatId}`]
+    const source = pendingSources.get(reporterChatId);
+    pendingSources.delete(reporterChatId);
+    const header = [
+      '🐞 Баг-репорт',
+      `От: ${name}`,
+      username ? `@${username}` : null,
+      `ID: ${reporterChatId}`,
+      source ? `Пришёл: ${sourceLabel(source)}` : null,
+    ]
       .filter(Boolean)
       .join('\n');
     await bot.telegram.sendMessage(targetGroupId, header, { message_thread_id: topic.message_thread_id }).catch(() => {});
@@ -123,10 +173,15 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
     if (!msg || msg.message_id == null) return; // service update (block/unblock), callback, edit — nothing to relay
     // Disabled on this deployment → redirect to the maintainer's bug-report bot.
     if (!enabled) {
-      await ctx.reply(`🐞 Это Telemax. По багам и вопросам пишите: https://t.me/${BUGREPORT_BOT_HANDLE}`).catch(() => {});
+      await ctx.reply(`🐞 Это Telemax. По багам и вопросам пишите: https://t.me/${BUGREPORT_BOT_HANDLE}?start=bridge`).catch(() => {});
       return;
     }
     if (msg.text?.startsWith('/start')) {
+      const source = startSource(msg.text);
+      if (source) {
+        if (pendingSources.size >= PENDING_SOURCES_MAX) pendingSources.delete(pendingSources.keys().next().value as number);
+        pendingSources.set(chatId, source);
+      }
       await ctx
         .reply('👋 Это Telemax. Опишите проблему одним сообщением — можно со скриншотом. Я передам разработчику, ответ придёт сюда.')
         .catch(() => {});
@@ -183,9 +238,11 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
     try {
       await bot.telegram.copyMessage(report.reporterChatId, targetGroupId, message.message_id);
     } catch (err) {
-      logger.error('Failed to relay maintainer reply to reporter', err);
+      const blocked = isBlockedByUser(err);
+      if (blocked) logger.info(`Reply not delivered: reporter ${report.reporterChatId} blocked the bot`);
+      else logger.error('Failed to relay maintainer reply to reporter', err);
       await bot.telegram
-        .sendMessage(targetGroupId, '⚠️ Не удалось доставить ответ (возможно, репортёр остановил бота).', { message_thread_id: topicId })
+        .sendMessage(targetGroupId, blocked ? REPLY_BLOCKED_WARNING : REPLY_FAILED_WARNING, { message_thread_id: topicId })
         .catch(() => {});
     }
     return true; // it IS a bug-report topic — consumed regardless of delivery outcome

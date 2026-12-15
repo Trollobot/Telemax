@@ -75,5 +75,5 @@ MAX всегда подключается напрямую.
 Помощь
 ------
 Сайт: https://telemax.svnest.ru
-Вопросы и ошибки: бот @TelemaxSvv_bot в Telegram
+Вопросы и ошибки: бот @TelemaxSvv_bot в Telegram — https://t.me/TelemaxSvv_bot?start=portable
 Исходный код (лицензия AGPL-3.0): https://github.com/Trollobot/Telemax

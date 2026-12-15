@@ -90,7 +90,10 @@ apt_get() {
 # understands since 2.34. An older git (Debian 11: 2.30, Ubuntu 20.04: 2.25) failed every tag, and a
 # fresh install stopped with «возможна подмена источника» — wrong, and no retry could ever help
 # (review 2026-09-26, shell-r2#1). True when the installed git is new enough (same check as update.sh).
-git_verifies_ssh_signatures() { printf '2.34\n%s\n' "$(git --version 2>/dev/null | awk '{print $3}')" | sort -C -V; }
+# Compared as numbers, not with `sort -C -V`, which some systems' sort lacks (seen live 2026-12-05).
+git_verifies_ssh_signatures() {
+  awk -v v="$(git --version 2>/dev/null | awk '{print $3}')" 'BEGIN { split(v, a, "."); exit !((a[1] + 0) > 2 || ((a[1] + 0) == 2 && (a[2] + 0) >= 34)) }'
+}
 # Prints why this host cannot verify a release signature at all (nokeygen | oldgit); nothing when it can.
 verify_blocker() {
   command -v ssh-keygen >/dev/null 2>&1 || { echo nokeygen; return 0; }

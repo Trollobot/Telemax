@@ -52,15 +52,19 @@ export function extractMyAccountId(loginPayload: unknown): number | null {
 }
 
 /**
- * ФИО (the contact's own profile first+last name) → ник (a custom label, ours
- * or theirs) → phone → numeric id, in that order — matches how a person would
- * actually want a stranger identified when no saved contact name exists.
+ * The name from the owner's MAX address book (CUSTOM) → the contact's own profile name (ФИО, then
+ * ник) → phone → numeric id: a saved contact reads as the owner named them, a stranger as they
+ * call themselves.
  */
 export function resolveContactDisplayName(id: number, profile: ContactProfile | undefined): string {
   if (!profile) return `MAX ID ${id}`;
   return (
-    fullName(profile.names, 'ONEME') ??
+    // The name the owner saved the contact under in MAX comes first — MAX itself shows it that way;
+    // the contact's own profile name used to win, so topics carried names the people picked for
+    // themselves (GitHub discussion #6, 2026-12).
+    fullName(profile.names, 'CUSTOM') ??
     label(profile.names, 'CUSTOM') ??
+    fullName(profile.names, 'ONEME') ??
     label(profile.names, 'ONEME') ??
     formatPhone(profile.phone) ??
     `MAX ID ${id}`
@@ -72,7 +76,7 @@ export function resolveContactDisplayName(id: number, profile: ContactProfile | 
  * createDialog come back as type 'CHAT' with an empty title — without this they'd
  * render as the "CHAT <id>" fallback instead of the other person's name).
  */
-function looksLikeDialog(c: RawChat, participantIds: number[], myAccountId: number | null): boolean {
+export function looksLikeDialog(c: RawChat, participantIds: number[], myAccountId: number | null): boolean {
   return c.type === 'DIALOG' || (!c.title && participantIds.length === 2 && myAccountId != null && participantIds.includes(myAccountId));
 }
 

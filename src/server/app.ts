@@ -595,7 +595,7 @@ const BOT_COMMANDS = [
   { command: 'newgroup', description: 'Создать группу в MAX: /newgroup <название>' },
   { command: 'invite', description: 'Пригласить в группу: /invite <MAX ID>' },
   { command: 'kick', description: 'Удалить из группы: /kick <MAX ID>' },
-  { command: 'rename', description: 'Переименовать группу: /rename <название>' },
+  { command: 'rename', description: 'Переименовать группу или тему личного чата: /rename <название>' },
   { command: 'setdesc', description: 'Изменить описание группы: /setdesc <текст>' },
   { command: 'leavegroup', description: 'Выйти из группы (требует подтверждения)' },
   { command: 'deletegroup', description: 'Удалить группу (требует подтверждения)' },

@@ -185,8 +185,10 @@ if ! command -v ssh-keygen >/dev/null 2>&1; then
 fi
 # git reads SSH signatures only since 2.34 (Debian 11, Ubuntu 20.04 ship older): every tag failed
 # verification and the refusal below blamed the source (review 2026-09-27, shell-r3.1#5).
+# Compared as numbers, not with `sort -C -V`: a system whose sort lacks -C/-V (BusyBox-like, seen live
+# 2026-12-05 on git 2.56.1) took any git for «too old» and refused every update.
 GIT_V=$(git --version | awk '{print $3}')
-if ! printf '2.34\n%s\n' "$GIT_V" | sort -C -V; then
+if ! awk -v v="$GIT_V" 'BEGIN { split(v, a, "."); exit !((a[1] + 0) > 2 || ((a[1] + 0) == 2 && (a[2] + 0) >= 34)) }'; then
   STEP="проверка подписи релиза"
   report_failure "$STEP" "git too old for ssh signatures"
   notify "❌ Обновление невозможно: git ${GIT_V} не умеет проверять подписи релизов (нужен 2.34+). Установите git новее (на Debian 11 — из bullseye-backports) или обновите ОС до Ubuntu 22.04+ / Debian 12+. Рабочая версия НЕ тронута.${REPORT_NOTE}"

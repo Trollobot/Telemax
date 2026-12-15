@@ -94,6 +94,19 @@ describe('ChatMapStore', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('keeps an owner-chosen title and hands it back to MAX names on request', async () => {
+    const store = new ChatMapStore(filePath);
+    await store.upsert({ maxChatId: 1, telegramTopicId: 10, title: 'Анна', createdAt: 'a', historyBackfillCursor: '5' });
+    await store.setCustomTitle(1, 10, 'Аня работа', true);
+    expect(await store.getByMaxChatId(1)).toMatchObject({ title: 'Аня работа', customTitle: true, historyBackfillCursor: '5' });
+    await store.setCustomTitle(1, 99, 'Чужая тема', true); // the chat lives in another topic now
+    expect((await store.getByMaxChatId(1))?.title).toBe('Аня работа');
+    await store.setCustomTitle(1, 10, 'Анна', false);
+    const back = await store.getByMaxChatId(1);
+    expect(back?.title).toBe('Анна');
+    expect(back && 'customTitle' in back).toBe(false);
+  });
+
   it('parks a corrupt file, restores from .bak, and keeps working', async () => {
     const first = new ChatMapStore(filePath);
     await first.upsert({ maxChatId: 1, telegramTopicId: 10, createdAt: 'a' }); // first write also refreshes .bak

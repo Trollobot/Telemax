@@ -328,8 +328,8 @@ cd /opt/telemax && (umask 077; grep -v '^TELEGRAM_PROXY=' .env > .env.tmp && pri
 
 6. **При входе в MAX: «Приложение устарело, пожалуйста, обновитесь».** MAX время от времени перестаёт пускать старые версии клиента, а мост представляется ему десктопным MAX. Сначала проверьте обновление моста: `/version` в группе → «Обновить» — исправление может быть уже выпущено. Если обновления нет — впишите актуальную версию сами, в `.env`:
    ```bash
-   MAX_APP_VERSION=26.43.0
-   MAX_BUILD_NUMBER=85135
+   MAX_APP_VERSION=26.44.1
+   MAX_BUILD_NUMBER=85905
    ```
    и пересоздайте контейнер: `docker compose up -d --force-recreate`. Текущие номера — в репозитории MAX для Linux: https://download.max.ru/linux/deb/dists/stable/main/binary-amd64/Packages. Первая строка `Version:` — это версия, а число перед `.deb` в строке `Filename:` (например, `MAX-26.38.0.82021.deb`) — номер сборки.
 
@@ -385,7 +385,7 @@ systemctl disable --now telemax-updater.timer   # выключить совсе�
 
 ## Обратная связь
 
-Нашли баг или есть вопрос — напишите боту [@TelemaxSvv_bot](https://t.me/TelemaxSvv_bot) прямо в Telegram (ответим там же) или заведите [Issue](https://github.com/Trollobot/Telemax/issues). Идеями и впечатлениями можно поделиться в [Discussions](https://github.com/Trollobot/Telemax/discussions).
+Нашли баг или есть вопрос — напишите боту [@TelemaxSvv_bot](https://t.me/TelemaxSvv_bot?start=readme) прямо в Telegram (ответим там же) или заведите [Issue](https://github.com/Trollobot/Telemax/issues). Идеями и впечатлениями можно поделиться в [Discussions](https://github.com/Trollobot/Telemax/discussions).
 
 ## Поддержать проект
 

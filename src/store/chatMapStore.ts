@@ -30,6 +30,10 @@ export interface ChatMapping {
   // Set before that fill, cleared once the «📜 Ещё 20 постов» line went out AFTER its last post —
   // so a fill that breaks off and resumes still ends with the button, once.
   morePostsBefore?: number;
+  // The topic's name was chosen by the owner — /rename in a 1:1, or renamed by hand in Telegram: the
+  // bridge never renames it to a MAX name again (it used to, on every sync and incoming message).
+  // `/rename` with no name in a 1:1 clears it and brings the MAX name back.
+  customTitle?: boolean;
 }
 
 /**
@@ -112,6 +116,7 @@ export class ChatMapStore {
     banned?: boolean;
     pendingUserId?: string;
     morePostsBefore?: number;
+    customTitle?: boolean;
   }): Promise<void> {
     const normalized: ChatMapping = { ...mapping, maxChatId: String(mapping.maxChatId) };
     const all = await this.load();
@@ -139,6 +144,17 @@ export class ChatMapStore {
     const current = await this.getByMaxChatId(maxChatId);
     if (!current || current.telegramTopicId !== telegramTopicId || current.title === title) return;
     await this.upsert({ ...current, title });
+  }
+
+  /** Records a title the owner chose (`custom` true) or hands the topic back to MAX names (false) —
+   * see ChatMapping.customTitle. Re-reads the entry, like setTitle; no-op when the chat now lives in
+   * another topic. */
+  async setCustomTitle(maxChatId: unknown, telegramTopicId: number, title: string, custom: boolean): Promise<void> {
+    const current = await this.getByMaxChatId(maxChatId);
+    if (!current || current.telegramTopicId !== telegramTopicId) return;
+    if (current.title === title && !!current.customTitle === custom) return;
+    const { customTitle: _old, ...rest } = current;
+    await this.upsert(custom ? { ...rest, title, customTitle: true } : { ...rest, title });
   }
 
   /** Sets (a number) or clears (undefined) the pending «📜 Ещё 20 постов» line — see ChatMapping.morePostsBefore. Re-reads the entry, like setTitle. */

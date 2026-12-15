@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Telegraf } from 'telegraf';
 import { splitTelegramText, truncateCodePoints, truncateUtf16, MAX_TEXT_LIMIT, TELEGRAM_TEXT_LIMIT } from '../src/bridge/text.js';
-import { dialogParticipantIds, isFallbackTitle, resolveChatName, resolveContactDisplayName } from '../src/max/names.js';
+import { dialogParticipantIds, isFallbackTitle, looksLikeDialog, resolveChatName, resolveContactDisplayName } from '../src/max/names.js';
 import { clampTopicTitle, ensureTopicForMaxChat, withTopicLock } from '../src/telegram/bot.js';
 import { fitsTelegramPhoto, imageExtension, imageSize, telegramSendKind, TELEGRAM_PHOTO_LIMIT_BYTES, TELEGRAM_UPLOAD_LIMIT_BYTES } from '../src/bridge/attachments.js';
 import {
@@ -162,6 +162,28 @@ describe('isChatClosedNotice', () => {
   });
 });
 
+describe('resolveContactDisplayName', () => {
+  it('puts the name from the owner’s address book first', () => {
+    const p = { names: [{ type: 'ONEME', firstName: 'Анна', lastName: 'Петрова' }, { type: 'CUSTOM', firstName: 'Аня', lastName: 'бухгалтер' }] };
+    expect(resolveContactDisplayName(5, p)).toBe('Аня бухгалтер');
+    expect(resolveContactDisplayName(5, { names: [{ type: 'ONEME', name: 'Анна' }, { type: 'CUSTOM', name: 'Аня' }] })).toBe('Аня');
+  });
+
+  it('falls back to the contact’s own name, then the phone', () => {
+    expect(resolveContactDisplayName(5, { names: [{ type: 'ONEME', firstName: 'Анна', lastName: 'Петрова' }] })).toBe('Анна Петрова');
+    expect(resolveContactDisplayName(5, { names: [], phone: 79990001122 })).toBe('+79990001122');
+  });
+});
+
+describe('looksLikeDialog', () => {
+  it('takes a title-less two-person CHAT with the owner for a 1:1, a titled one for a group', () => {
+    expect(looksLikeDialog({ type: 'DIALOG' }, [], null)).toBe(true);
+    expect(looksLikeDialog({ type: 'CHAT', participants: {} }, [1, 2], 1)).toBe(true);
+    expect(looksLikeDialog({ type: 'CHAT', title: 'Двое' }, [1, 2], 1)).toBe(false);
+    expect(looksLikeDialog({ type: 'CHAT' }, [1, 2, 3], 1)).toBe(false);
+  });
+});
+
 describe('isFallbackTitle', () => {
   it('recognizes every generic stand-in title', () => {
     for (const t of ['CHAT 123', 'CHAT -70000000001', 'DIALOG 5', 'CHANNEL -100', 'GROUP 7', 'Chat 9', 'MAX ID 42', 'MAX chat 484245649']) {
@@ -195,7 +217,7 @@ describe('clampTopicTitle', () => {
 });
 
 function fakeTopicWorld() {
-  const mappings = new Map<string, { maxChatId: string; telegramTopicId: number; title?: string }>();
+  const mappings = new Map<string, { maxChatId: string; telegramTopicId: number; title?: string; customTitle?: boolean }>();
   const tick = () => new Promise((r) => setTimeout(r, 5));
   const store = {
     async getByMaxChatId(id: unknown) {
@@ -242,6 +264,14 @@ describe('ensureTopicForMaxChat', () => {
     await ensureTopicForMaxChat(w.bot, 'g', 9, w.store, 'CHAT 9');
     expect(w.editForumTopic).not.toHaveBeenCalled();
     expect(w.mappings.get('9')?.title).toBe('Анна');
+  });
+
+  it('leaves a topic the owner named alone', async () => {
+    const w = fakeTopicWorld();
+    w.mappings.set('9', { maxChatId: '9', telegramTopicId: 1, title: 'Аня работа', customTitle: true });
+    await ensureTopicForMaxChat(w.bot, 'g', 9, w.store, 'Анна Петрова');
+    expect(w.editForumTopic).not.toHaveBeenCalled();
+    expect(w.mappings.get('9')?.title).toBe('Аня работа');
   });
 
   it('clamps a long title for both rename and create', async () => {
