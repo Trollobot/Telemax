@@ -286,10 +286,10 @@ describe('isUploadReadyPush', () => {
 describe('MAX user agent', () => {
   it('presents the current desktop client and lets .env override it', async () => {
     const { maxUserAgent } = await import('../src/max/client.js');
-    expect(maxUserAgent({})).toMatchObject({ deviceType: 'DESKTOP', appVersion: '26.44.1', buildNumber: 85905 });
-    expect(maxUserAgent({ MAX_APP_VERSION: '26.44.1', MAX_BUILD_NUMBER: '81234' })).toMatchObject({ appVersion: '26.44.1', buildNumber: 81234 });
+    expect(maxUserAgent({})).toMatchObject({ deviceType: 'DESKTOP', appVersion: '26.45.0', buildNumber: 86508 });
+    expect(maxUserAgent({ MAX_APP_VERSION: '26.45.0', MAX_BUILD_NUMBER: '81234' })).toMatchObject({ appVersion: '26.45.0', buildNumber: 81234 });
     // Junk falls back to the built-in pair rather than sending something MAX would refuse outright.
-    expect(maxUserAgent({ MAX_APP_VERSION: 'latest', MAX_BUILD_NUMBER: '-1' })).toMatchObject({ appVersion: '26.44.1', buildNumber: 85905 });
+    expect(maxUserAgent({ MAX_APP_VERSION: 'latest', MAX_BUILD_NUMBER: '-1' })).toMatchObject({ appVersion: '26.45.0', buildNumber: 86508 });
   });
 });
 
