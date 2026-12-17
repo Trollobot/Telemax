@@ -5,6 +5,8 @@ import path from 'node:path';
 export interface BridgeSettings {
   /** How many days back a topic filled from scratch reaches; 0 = the whole history. Unset = asked (or the default). */
   historyDays?: number;
+  /** 👀 on the newest own message of a 1:1 until it is read in MAX (readReceipts.ts). Unset = on. */
+  readReceipts?: boolean;
 }
 
 /**

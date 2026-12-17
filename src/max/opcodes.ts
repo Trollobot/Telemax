@@ -56,6 +56,10 @@ export const OPCODES = {
   // mark}. Opcode and the first two fields confirmed live 2026-10-04; `payload` (the pressed
   // button's own) is the third parameter of libcore's SendCallback.
   MSG_CALLBACK: 0x0076,
+  // Marks a chat read up to `mark` (a message time): {type: 'READ_MESSAGE', chatId, mark, messageId?}
+  // -> {mark, unread}. Read from MAX's web client 2026-12-17 (it sends this as a chat is read; its
+  // «прочитать все» leaves messageId out). Other types: SET_AS_UNREAD, READ_REACTION.
+  CHAT_MARK: 0x0032,
   // Not in max-protocol-full.md — supplied by the user from their own reverse-engineering
   // (2026-08-07). {count} request; PHOTO/FILE return an upload slot {url, ...ids},
   // FILE_DOWNLOAD exchanges {chatId, messageId, fileId} for a signed {url}.
@@ -137,8 +141,9 @@ export const OPCODES = {
   // — supplied by the user 2026-08-10. `link.messageId` is a decimal STRING, not the usual int.
   FORWARD: 0x0046,
   MSG_GET: 0x0047,
-  // Not in max-protocol-full.md — inferred live on 2026-08-06 from real traffic:
-  // payload {chatId, userId, mark, setAsUnread}, looks like a read-marker update.
+  // A read mark moved: {chatId, userId, mark, unread?, setAsUnread?} — `userId` has read `chatId`
+  // up to `mark` (a message time: a message is read by them when its time <= mark). Inferred live
+  // 2026-08-06, shape confirmed from MAX's web client 2026-12-17 (its handler for push 130).
   PUSH_READ_MARK: 0x0082,
   PUSH_PRESENCE: 0x0084,
   VOTERS_LIST_BY_ANSWER: 0x0131,

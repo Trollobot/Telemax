@@ -38,6 +38,7 @@ import { splitTelegramText, truncateCodePoints, truncateUtf16, MAX_TEXT_LIMIT, T
 import { nativeStickersEnabled, uploadTelegramAttachmentToMax, wasZipped } from './upload.js';
 import { FileShare, fileShareOptionsFromEnv, TELEGRAM_BOT_DOWNLOAD_LIMIT } from './fileShare.js';
 import { createBigFiles } from './bigFiles.js';
+import { createReadReceipts } from './readReceipts.js';
 import { canRenderAnimatedStickers } from './lottie.js';
 import { reportBridgeError } from './errorReporter.js';
 import { addToMaxContacts, countRu, logoutConfirmView, profileName, wireControlPanel, type MaxProxyControl, type PauseControl } from './panel.js';
@@ -2328,11 +2329,52 @@ export function wireBridge({
    * own just-sent message past the stale cursor and relay it to Telegram a second time (hit live
    * 2026-08-13). Inside the chat's queue, so it lands after any incoming delivery still running.
    */
-  function rememberOutgoingSend(chatId: unknown, cid: number, serverTime: unknown): void {
+  function rememberOutgoingSend(chatId: unknown, cid: number, serverTime: unknown, telegramMessageId?: number, peer?: number): void {
     outgoingCids.remember(cid);
     lastOutAt = Date.now();
     chatSync.runInChat(chatId, () => chatSync.advanceCursor(chatId, serverTime, 'outgoing send')).catch(() => undefined);
+    // The owner's own message from a topic: the chat counts as read in MAX, and in a 1:1 it gets the 👀.
+    if (telegramMessageId != null) void readReceipts.ownSend(chatId, telegramMessageId, serverTime, peer).catch((err) => logger.warn('Read receipts: own send', err));
   }
+
+  /** The other person of a 1:1 MAX chat in the cache, or null (a group, a channel, «Избранное», a chat not cached yet). */
+  function dialogPeer(maxChatId: string): number | null {
+    const chat = getChats().find((c) => c && typeof c === 'object' && String((c as { id?: unknown }).id) === maxChatId) as
+      | { type?: string; title?: string; participants?: Record<string, unknown> }
+      | undefined;
+    if (!chat?.participants) return null;
+    const me = getMyAccountId();
+    const ids = Object.keys(chat.participants).map(Number).filter((id) => !Number.isNaN(id));
+    if (!looksLikeDialog(chat, ids, me) && !(chat.type == null && ids.length === 2)) return null;
+    const others = ids.filter((id) => id !== me);
+    return others.length === 1 ? (others[0] as number) : null;
+  }
+
+  // Read receipts (readReceipts.ts): written in a topic = read in MAX; 👀 on the newest own message of
+  // a 1:1 until the other person has read it there.
+  const readReceipts = createReadReceipts({
+    setReaction: async (telegramMessageId, emoji) => {
+      await bot.telegram.setMessageReaction(targetGroupId, telegramMessageId, emoji ? [{ type: 'emoji', emoji: emoji as TelegramEmoji }] : []);
+    },
+    // Watches key chats by string; MAX wants the id as a number (BigInt past 2^53, as chat ids come in).
+    markChatRead: (maxChatId, mark) => {
+      const n = Number(maxChatId);
+      return max.markChatRead(Number.isSafeInteger(n) ? n : BigInt(maxChatId), mark);
+    },
+    dialogPeer,
+    cachedReadMark: (maxChatId, userId) => {
+      const chat = getChats().find((c) => c && typeof c === 'object' && String((c as { id?: unknown }).id) === maxChatId) as
+        | { participants?: Record<string, unknown> }
+        | undefined;
+      const mark = chat?.participants?.[String(userId)];
+      return typeof mark === 'number' ? mark : typeof mark === 'bigint' ? Number(mark) : undefined;
+    },
+    myAccountId: getMyAccountId,
+    enabled: () => settings?.get().readReceipts !== false,
+  });
+  void readReceipts.load().then(() => readReceipts.sweep());
+  const READ_SWEEP_MS = 60_000;
+  setInterval(() => void readReceipts.sweep().catch((err) => logger.warn('Read receipts: sweep', err)), READ_SWEEP_MS).unref();
 
   // Big files through links (fileShare.ts / bigFiles.ts): Telegram's bot limits are 20 MB down and
   // 50 MB up, MAX takes 4 GB.
@@ -2351,7 +2393,7 @@ export function wireBridge({
     targetGroupId,
     fileShare,
     onSentToMax: (ticket, sent) => {
-      rememberOutgoingSend(ticket.maxChatId, sent.cid, sent.time);
+      rememberOutgoingSend(ticket.maxChatId, sent.cid, sent.time, ticket.telegramMessageId);
       messageLinks.add({ maxChatId: ticket.maxChatId, maxMessageId: sent.messageId, telegramMessageId: ticket.telegramMessageId, telegramTopicId: ticket.topicId, outgoing: true });
     },
   });
@@ -2367,6 +2409,8 @@ export function wireBridge({
 
   /** Forgets one message's link together with its relayed-reaction entry — once it's deleted on either side nothing should poll or probe it again. */
   function forgetLink(maxChatId: unknown, maxMessageId: unknown): void {
+    const gone = messageLinks.getByMax(maxChatId, maxMessageId);
+    if (gone) readReceipts.forgetMessage(gone.telegramMessageId);
     messageLinks.remove(maxChatId, maxMessageId);
     lastRelayedReaction.delete(`${String(maxChatId)}:${String(maxMessageId)}`);
   }
@@ -2385,6 +2429,7 @@ export function wireBridge({
 
   /** Forgets every link (and relayed reaction) of one MAX chat — call BEFORE deleting its topic, see MessageLinkStore.removeByChat. */
   function forgetChatLinks(maxChatId: unknown): void {
+    readReceipts.forgetChat(maxChatId);
     const dropped = messageLinks.removeByChat(maxChatId);
     const prefix = `${String(maxChatId)}:`;
     for (const key of [...lastRelayedReaction.keys()]) {
@@ -2398,6 +2443,7 @@ export function wireBridge({
     messageLinks.clear();
     pollLinks.clear();
     lastRelayedReaction.clear();
+    readReceipts.forgetAll();
   }
 
   // Poll votes arrive as a repeat PUSH_MESSAGE (same messageId, updated attaches[0].state — confirmed
@@ -2483,7 +2529,13 @@ export function wireBridge({
   async function probeMessageState(link: MessageLink): Promise<'alive' | 'gone' | 'unknown'> {
     const relayed = lastRelayedReaction.get(`${String(link.maxChatId)}:${String(link.maxMessageId)}`);
     // relayed.emoji is stored in MAX form (pollReactionRemovals compares it against getReactions).
-    const reaction = relayed ? [{ type: 'emoji' as const, emoji: toTelegramReaction(relayed.emoji) as TelegramEmoji }] : [];
+    // …and so does a 👀 still waiting for the other person to read the message (readReceipts.ts).
+    const pending = relayed ? undefined : readReceipts.pendingEmoji(link.telegramMessageId);
+    const reaction = relayed
+      ? [{ type: 'emoji' as const, emoji: toTelegramReaction(relayed.emoji) as TelegramEmoji }]
+      : pending
+        ? [{ type: 'emoji' as const, emoji: pending as TelegramEmoji }]
+        : [];
     try {
       await bot.telegram.setMessageReaction(targetGroupId, link.telegramMessageId, reaction);
       return 'alive'; // ok — the message exists (reaction re-affirmed, or empty no-op accepted)
@@ -2636,6 +2688,8 @@ export function wireBridge({
       if (payload?.chatId != null) void chatSync.runInChat(payload.chatId, () => handleIncomingCall(payload));
     } else if (event.opcode === OPCODES.NOTIF_MSG_DELETE) {
       void handleMaxMessageDelete(event.payload);
+    } else if (event.opcode === OPCODES.PUSH_READ_MARK) {
+      void readReceipts.onReadMark(event.payload).catch((err) => logger.warn('Read receipts: read mark', err));
     } else if (event.opcode === OPCODES.NOTIF_MSG_REACTIONS_CHANGED || event.opcode === OPCODES.NOTIF_MSG_YOU_REACTED) {
       // Deliberate diagnostic, not dead code: never fired for a real reaction (tested live
       // 2026-08-08 — CHAT_UPDATE is the real path). Logged at `info` so that if it ever does fire
@@ -2685,6 +2739,7 @@ export function wireBridge({
       // Recorded only once Telegram accepted it: the probe re-affirms this exact emoji and
       // pollReactionRemovals clears it, so a rejected emoji must not be remembered.
       lastRelayedReaction.set(key, { chatId: chat.id, messageId: chat.lastReactedMessageId, emoji: chat.lastReaction });
+      readReceipts.replacedByReaction(link.telegramMessageId); // the reaction took the 👀's place — and says «read» as well
     } catch (err) {
       // lastReaction is sticky across unrelated CHAT_UPDATEs — a refused emoji would be retried on every one.
       if (isReactionInvalid(telegramErrorText(err))) {
@@ -3714,6 +3769,15 @@ export function wireBridge({
     logout: logoutMax,
     openJoinedChat,
     historyDepth: settings ? { get: historyDays, set: (days) => settings.set({ historyDays: days }) } : undefined,
+    readMarks: settings
+      ? {
+          get: () => settings.get().readReceipts !== false,
+          set: async (on) => {
+            await settings.set({ readReceipts: on });
+            if (!on) await readReceipts.clearAll();
+          },
+        }
+      : undefined,
     maxProxy,
     files: fileShare,
     resendToMax: (id) => bigFiles.resendToMax(id),
@@ -4425,7 +4489,7 @@ export function wireBridge({
       } catch (err) {
         throw new Error(`${(err as Error).message} (в MAX ушло частей: ${i + 1} из ${total})`, { cause: err });
       }
-      rememberOutgoingSend(chatId, sent.cid, sent.time);
+      rememberOutgoingSend(chatId, sent.cid, sent.time, link.telegramMessageId);
       if (sent.messageId != null) (link.extraMaxMessageIds ??= []).push(sent.messageId);
     }
     if (total > 1) logger.info(`TG -> MAX: message ${link.telegramMessageId} went to chat ${String(chatId)} as ${total} MAX messages (over ${MAX_TEXT_LIMIT} chars)`);
@@ -4584,7 +4648,7 @@ export function wireBridge({
           chatSync.markCaughtUp(opened.chatId);
           messageLinks.add(link);
         });
-        rememberOutgoingSend(opened.chatId, opened.cid, opened.time);
+        rememberOutgoingSend(opened.chatId, opened.cid, opened.time, ctx.message.message_id, Number(mapping.pendingUserId));
         logger.info(
           `Opened new MAX 1:1 dialog ${String(opened.chatId)} with user ${mapping.pendingUserId} (topic ${topicId})`,
         );
@@ -4601,7 +4665,7 @@ export function wireBridge({
       if (location) {
         const locationAttach = { _type: 'LOCATION', latitude: location.latitude, longitude: location.longitude, zoom: 14 };
         const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, null, [locationAttach]);
-        rememberOutgoingSend(mapping.maxChatId, cid, time);
+        rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
         messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
         copyToBroadcasts(messageId, time);
         return;
@@ -4620,7 +4684,7 @@ export function wireBridge({
           name: contact.first_name,
         };
         const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, null, [contactAttach]);
-        rememberOutgoingSend(mapping.maxChatId, cid, time);
+        rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
         messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
         copyToBroadcasts(messageId, time);
         return;
@@ -4635,7 +4699,7 @@ export function wireBridge({
           settings,
         };
         const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, null, [pollAttach]);
-        rememberOutgoingSend(mapping.maxChatId, cid, time);
+        rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
         // Linked right away, not after the hint: a catch-up reaching the poll during that extra
         // round trip would find no link and post it again.
         messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
@@ -4660,7 +4724,7 @@ export function wireBridge({
       if (text) {
         const [firstPiece = text, ...morePieces] = piecesForMax(text);
         const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, firstPiece, [], replyLink);
-        rememberOutgoingSend(mapping.maxChatId, cid, time);
+        rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
         const link: MessageLink = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
         messageLinks.add(link);
         copyToBroadcasts(messageId, time);
@@ -4758,7 +4822,7 @@ export function wireBridge({
       if (nativeStickerId != null) {
         void max.removeRecentSticker(nativeStickerId).catch((err) => logger.warn('Could not take the sticker out of MAX «недавние»', err));
       }
-      rememberOutgoingSend(mapping.maxChatId, cid, time);
+      rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
       messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
       copyToBroadcasts(messageId, time);
       // MAX refused the file itself and got a .zip of it (upload.ts) — the sender should know why.

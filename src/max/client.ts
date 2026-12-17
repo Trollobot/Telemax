@@ -1334,6 +1334,12 @@ export class MaxClient extends EventEmitter {
     return { stickerId: id };
   }
 
+  /** Marks `chatId` read up to `mark` (a message time, ms) — what MAX's own client does as the chat is read. */
+  async markChatRead(chatId: unknown, mark: number): Promise<void> {
+    const { dir, payload } = await this.request(OPCODES.CHAT_MARK, { type: 'READ_MESSAGE', chatId, mark });
+    if (dir === DIR.ERR) throw new Error(describeAuthError(payload, 'CHAT_MARK failed'));
+  }
+
   /** Takes a sticker out of the account's «недавние» (a created sticker lands there). False when MAX had nothing to remove. */
   async removeRecentSticker(stickerId: unknown): Promise<boolean> {
     const { dir, payload } = await this.request(OPCODES.ASSETS_REMOVE, { type: 'RECENT', ids: [stickerId] });

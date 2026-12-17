@@ -72,6 +72,29 @@ export function isBlockedByUser(err: unknown): boolean {
   return /bot was blocked by the user|user is deactivated/i.test(text);
 }
 
+/**
+ * «Кто вы?» on /start: whether the writer runs a bridge, is about to set one up, or just found the bot
+ * (people who wrote to someone else's bridge often think Telemax is a shared ready-made bot).
+ * The answer goes into the report header next to «Пришёл:». Exported for tests.
+ */
+export const WHO_CHOICES = {
+  own: { button: '🛠 У меня свой мост', label: 'свой мост' },
+  plan: { button: '📦 Хочу поставить', label: 'хочет поставить' },
+  stray: { button: '🔎 Просто нашёл бота', label: 'просто нашёл бота' },
+} as const;
+export type WhoChoice = keyof typeof WHO_CHOICES;
+export const WHO_PREFIX = 'tlmx_who:';
+export const WHO_PROMPT = '👋 Это поддержка Telemax — моста между MAX и Telegram. Кто вы?';
+export const REPORT_PROMPT = 'Опишите проблему или вопрос одним сообщением — можно со скриншотом. Я передам разработчику, ответ придёт сюда.';
+export const STRAY_REPLY =
+  'Готового общего бота нет: Telemax ставится на свой сервер — у каждого свой бот и своя группа в Telegram. Пошаговая инструкция: https://telemax.svnest.ru/max-v-telegram/\n\n' +
+  'Если вопрос всё-таки есть — напишите его сюда одним сообщением.';
+
+/** The «Кто вы?» buttons. Exported for tests. */
+export function whoKeyboard(): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } {
+  return { inline_keyboard: (Object.keys(WHO_CHOICES) as WhoChoice[]).map((k) => [{ text: WHO_CHOICES[k].button, callback_data: `${WHO_PREFIX}${k}` }]) };
+}
+
 export const REPLY_BLOCKED_WARNING = '⚠️ Репортёр заблокировал бота — ответ не дойдёт.';
 export const REPLY_FAILED_WARNING = '⚠️ Не удалось доставить ответ (возможно, репортёр остановил бота).';
 
@@ -105,6 +128,11 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
   const store = deps.store ?? new BugReportStore();
   const recent = new Map<number, number[]>(); // reporterChatId -> recent message timestamps
   const pendingSources = new Map<number, string>(); // reporterChatId -> /start label
+  const pendingWho = new Map<number, WhoChoice>(); // reporterChatId -> «Кто вы?» answer
+  const remember = <V>(map: Map<number, V>, chatId: number, value: V): void => {
+    if (!map.has(chatId) && map.size >= PENDING_SOURCES_MAX) map.delete(map.keys().next().value as number);
+    map.set(chatId, value);
+  };
 
   function rateLimited(chatId: number): boolean {
     const now = Date.now();
@@ -136,12 +164,15 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
     // Header so the maintainer knows who's on the other end even if the topic gets renamed.
     const source = pendingSources.get(reporterChatId);
     pendingSources.delete(reporterChatId);
+    const who = pendingWho.get(reporterChatId);
+    pendingWho.delete(reporterChatId);
     const header = [
       '🐞 Баг-репорт',
       `От: ${name}`,
       username ? `@${username}` : null,
       `ID: ${reporterChatId}`,
       source ? `Пришёл: ${sourceLabel(source)}` : null,
+      who ? `Кто: ${WHO_CHOICES[who].label}` : null,
     ]
       .filter(Boolean)
       .join('\n');
@@ -169,6 +200,17 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
   async function handleIncomingPrivate(ctx: Context): Promise<void> {
     const chatId = ctx.chat?.id;
     if (chatId == null) return;
+    // A «Кто вы?» button (the only buttons the inbox sends).
+    const cbData = (ctx.callbackQuery as { data?: string } | undefined)?.data;
+    if (enabled && cbData?.startsWith(WHO_PREFIX)) {
+      const who = cbData.slice(WHO_PREFIX.length) as WhoChoice;
+      await ctx.answerCbQuery().catch(() => {});
+      if (!(who in WHO_CHOICES)) return;
+      remember(pendingWho, chatId, who);
+      const text = who === 'stray' ? STRAY_REPLY : `${WHO_CHOICES[who].button}. ${REPORT_PROMPT}`;
+      await ctx.editMessageText(text, { link_preview_options: { is_disabled: true } }).catch(() => ctx.reply(text).catch(() => {}));
+      return;
+    }
     const msg = ctx.message as { text?: string; message_id?: number } | undefined;
     if (!msg || msg.message_id == null) return; // service update (block/unblock), callback, edit — nothing to relay
     // Disabled on this deployment → redirect to the maintainer's bug-report bot.
@@ -178,13 +220,8 @@ export function createBugReports(deps: BugReportsDeps): BugReports {
     }
     if (msg.text?.startsWith('/start')) {
       const source = startSource(msg.text);
-      if (source) {
-        if (pendingSources.size >= PENDING_SOURCES_MAX) pendingSources.delete(pendingSources.keys().next().value as number);
-        pendingSources.set(chatId, source);
-      }
-      await ctx
-        .reply('👋 Это Telemax. Опишите проблему одним сообщением — можно со скриншотом. Я передам разработчику, ответ придёт сюда.')
-        .catch(() => {});
+      if (source) remember(pendingSources, chatId, source);
+      await ctx.reply(WHO_PROMPT, { reply_markup: whoKeyboard() }).catch(() => {});
       return;
     }
     if (isCommandNotReport(msg.text)) {

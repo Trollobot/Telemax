@@ -7,6 +7,10 @@ import {
   REPLY_BLOCKED_WARNING,
   REPLY_FAILED_WARNING,
   createBugReports,
+  STRAY_REPLY,
+  WHO_PREFIX,
+  WHO_PROMPT,
+  whoKeyboard,
   isBlockedByUser,
   isCommandNotReport,
   sourceLabel,
@@ -84,9 +88,19 @@ describe('createBugReports', () => {
     const replies: string[] = [];
     const dm = (text: string, id = 1) =>
       ({ chat: { id: 555 }, from: { id: 555, first_name: 'Тест' }, message: { text, message_id: id }, reply: async (t: string) => void replies.push(t) }) as never;
+    const edited: string[] = [];
+    const press = (data: string) =>
+      ({
+        chat: { id: 555 },
+        from: { id: 555, first_name: 'Тест' },
+        callbackQuery: { data },
+        answerCbQuery: async () => true,
+        editMessageText: async (t: string) => void edited.push(t),
+        reply: async (t: string) => void replies.push(t),
+      }) as never;
     const store = new BugReportStore(path.join(mkdtempSync(path.join(os.tmpdir(), 'bugrep-')), 'b.json'));
     const reports = createBugReports({ bot: bot as never, targetGroupId: '-100', enabled: true, store });
-    return { sent, replies, dm, reports };
+    return { sent, replies, dm, press, edited, reports };
   }
 
   it('puts the start label into the new topic header', async () => {
@@ -119,5 +133,37 @@ describe('createBugReports', () => {
     await reports.handleIncomingPrivate(dm('Привет', 2));
     await reports.relayTopicReply({ chat: { id: -100 }, message: { message_thread_id: 77, message_id: 9 } } as never);
     expect(sent.at(-1)?.text).toBe(REPLY_FAILED_WARNING);
+  });
+
+  it('asks «Кто вы?» on /start and puts the answer into the header', async () => {
+    const { sent, replies, dm, press, edited, reports } = setup();
+    await reports.handleIncomingPrivate(dm('/start bridge'));
+    expect(replies.at(-1)).toBe(WHO_PROMPT);
+    await reports.handleIncomingPrivate(press(`${WHO_PREFIX}own`));
+    expect(edited.at(-1)).toContain('Опишите проблему');
+    await reports.handleIncomingPrivate(dm('Не приходят фото', 2));
+    const header = sent.find((m) => m.text?.startsWith('🐞 Баг-репорт'))?.text;
+    expect(header).toContain('Пришёл: ответ чужого моста');
+    expect(header).toContain('Кто: свой мост');
+  });
+
+  it('«Просто нашёл бота» gets the guide and opens no topic', async () => {
+    const { sent, dm, press, edited, reports } = setup();
+    await reports.handleIncomingPrivate(dm('/start'));
+    await reports.handleIncomingPrivate(press(`${WHO_PREFIX}stray`));
+    expect(edited.at(-1)).toBe(STRAY_REPLY);
+    expect(sent).toEqual([]);
+  });
+
+  it('ignores an unknown answer', async () => {
+    const { sent, dm, press, edited, reports } = setup();
+    await reports.handleIncomingPrivate(press(`${WHO_PREFIX}nope`));
+    expect(edited).toEqual([]);
+    await reports.handleIncomingPrivate(dm('Привет', 2));
+    expect(sent.find((m) => m.text?.startsWith('🐞 Баг-репорт'))?.text).not.toContain('Кто:');
+  });
+
+  it('has one button per answer', () => {
+    expect(whoKeyboard().inline_keyboard.map((r) => r[0]?.callback_data)).toEqual([`${WHO_PREFIX}own`, `${WHO_PREFIX}plan`, `${WHO_PREFIX}stray`]);
   });
 });

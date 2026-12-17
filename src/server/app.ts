@@ -816,7 +816,7 @@ async function reportIfJustRestarted(bot_: Telegraf): Promise<void> {
   await unlink(RESTART_REQUESTED_MARKER).catch(() => {});
   // A marker older than a few minutes is left over from a restart that never came back that way.
   if (marker.chatId == null || marker.messageId == null || Date.now() - (marker.at ?? 0) > 10 * 60_000) return;
-  const { text, markup } = systemView(maxSession.pausedUntil != null, '✅ Мост перезапущен — всё работает.', settingsStore.get().historyDays ?? DEFAULT_HISTORY_DAYS);
+  const { text, markup } = systemView(maxSession.pausedUntil != null, '✅ Мост перезапущен — всё работает.', settingsStore.get().historyDays ?? DEFAULT_HISTORY_DAYS, settingsStore.get().readReceipts !== false);
   await bot_.telegram
     .editMessageText(marker.chatId, marker.messageId, undefined, text, { reply_markup: markup })
     .catch((err) => logger.error('Failed to put the panel back after a restart', err));

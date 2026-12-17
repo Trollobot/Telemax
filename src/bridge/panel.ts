@@ -58,6 +58,8 @@ export interface ControlPanelDeps {
   openJoinedChat?: (chat: MaxLinkChat) => Promise<{ ok: boolean; error?: string; topicName: string; chatLink?: string }>;
   /** «📜 История»: how far back a topic filled from scratch reaches (days, 0 = all) — settings.json via sync.ts. */
   historyDepth?: { get: () => number; set: (days: number) => Promise<void> };
+  /** «👀 Отметка о прочтении» on/off — settings.json via sync.ts (readReceipts.ts). */
+  readMarks?: { get: () => boolean; set: (on: boolean) => Promise<void> };
   /** «🌐 Прокси для MAX» (server/app.ts). */
   maxProxy?: MaxProxyControl;
 }
@@ -418,7 +420,7 @@ export function logoutConfirmView(phone: string, back: { text: string; data: str
   };
 }
 /** «⚙️ Система» — exported for the bridge that comes back from «🔁 Перезапустить мост» (server/app.ts), with `note` under the title. */
-export function systemView(paused: boolean, note?: string, historyDays?: number): View {
+export function systemView(paused: boolean, note?: string, historyDays?: number, readMarksOn?: boolean): View {
   const pauseBtn = paused
     ? Markup.button.callback('▶️ Возобновить MAX', 'tlmx_panel:resume')
     : Markup.button.callback('⏸ Пауза MAX', 'tlmx_panel:pause');
@@ -429,6 +431,7 @@ export function systemView(paused: boolean, note?: string, historyDays?: number)
       [pauseBtn, Markup.button.callback('⬆️ Обновление', 'tlmx_panel:update')],
       [Markup.button.callback('🔄 Пересинхронизация', 'tlmx_panel:resync'), Markup.button.callback('📋 Команды', 'tlmx_panel:help')],
       ...(historyDays != null ? [[Markup.button.callback(`📜 История: ${historyDaysLabel(historyDays)}`, 'tlmx_panel:history')]] : []),
+      ...(readMarksOn != null ? [[Markup.button.callback(`👀 Отметка о прочтении: ${readMarksOn ? 'вкл' : 'выкл'}`, 'tlmx_panel:readmarks')]] : []),
       [Markup.button.callback('🌐 Прокси для MAX', 'tlmx_panel:mproxy')],
       [Markup.button.callback('🔁 Перезапустить мост', 'tlmx_panel:restart')],
       [Markup.button.callback('◀️ Назад', 'tlmx_panel:root')],
@@ -488,10 +491,10 @@ function pauseView(): View {
 }
 
 export function wireControlPanel(deps: ControlPanelDeps): void {
-  const { bot, targetGroupId, max, getActivePhone, triggerFullResync, leaves, startDialog, resolveContactName, getStatus, pause, files, resendToMax, offerStore, restart, logout, openJoinedChat, historyDepth, maxProxy } = deps;
+  const { bot, targetGroupId, max, getActivePhone, triggerFullResync, leaves, startDialog, resolveContactName, getStatus, pause, files, resendToMax, offerStore, restart, logout, openJoinedChat, historyDepth, maxProxy, readMarks } = deps;
   const card = (f: StoredFile, link?: string): View => fileCardView(f, files!, link, Boolean(resendToMax));
   const root = (): View => rootView(getActivePhone(), pause.until());
-  const system = (note?: string): View => systemView(pause.until() != null, note, historyDepth?.get());
+  const system = (note?: string): View => systemView(pause.until() != null, note, historyDepth?.get(), readMarks?.get());
 
   const edit = (ctx: Context, view: View) =>
     ctx.editMessageText(view.text, { reply_markup: view.markup }).catch((err) => {
@@ -677,6 +680,23 @@ export function wireControlPanel(deps: ControlPanelDeps): void {
     await historyDepth.set(days);
     await ctx.answerCbQuery(`📜 ${historyDaysLabel(days)}`).catch(() => {});
     await edit(ctx, system(`📜 История для новых тем: ${historyDaysLabel(days)}.`));
+  });
+  bot.action('tlmx_panel:readmarks', async (ctx) => {
+    if (!readMarks) {
+      await ctx.answerCbQuery().catch(() => {});
+      return;
+    }
+    const on = !readMarks.get();
+    await readMarks.set(on);
+    await ctx.answerCbQuery(on ? '👀 Включено' : '👀 Выключено').catch(() => {});
+    await edit(
+      ctx,
+      system(
+        on
+          ? '👀 Отметка о прочтении включена: в личных чатах на вашем последнем сообщении 👀, пока собеседник не прочитает его в MAX.'
+          : '👀 Отметка о прочтении выключена — снял 👀 с сообщений.',
+      ),
+    );
   });
   bot.action('tlmx_panel:pause', async (ctx) => {
     await ctx.answerCbQuery();
