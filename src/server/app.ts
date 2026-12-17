@@ -22,6 +22,7 @@ import { noteBoot, reportError } from '../bridge/telemetry.js';
 import { sleptDuring, startSleepWatch } from '../bridge/sleepWatch.js';
 import { createLogger } from '../logger.js';
 import { config } from './config.js';
+import { installLocalFileSends, localBotApi } from '../telegram/localApi.js';
 import { installQuietSends } from '../telegram/quiet.js';
 import { MaxSessionController } from './maxSession.js';
 import { getMaxProxy, loadMaxProxyOverride, maxProxySource, proxyUrlProblem, saveMaxProxyOverride } from '../max/proxy.js';
@@ -415,9 +416,10 @@ async function startServer(): Promise<void> {
   const savedSession = await sessionStore.load();
   noSessionAtBoot = savedSession == null;
   maxSession.start(savedSession);
+  const localTelegram = config.telegramEnabled ? localBotApi() : undefined;
   startStatusFile(() => {
     const st = maxSession.status();
-    const proxy = (process.env.TELEGRAM_PROXY ?? '').trim();
+    const proxy = localTelegram ? '' : (process.env.TELEGRAM_PROXY ?? '').trim();
     return {
       at: Date.now(),
       pid: process.pid,
@@ -430,11 +432,11 @@ async function startServer(): Promise<void> {
   // Build the Telegram proxy agent (TELEGRAM_PROXY from .env) before the bot is
   // built — Telegraf binds its agent at construction time, so this has to run
   // first. No-op when no proxy is configured.
-  initTelegramProxy();
+  if (!localTelegram) initTelegramProxy();
 
   // --- Telegram bot (optional — bridge stays dormant without credentials) ---
   if (config.telegramEnabled) {
-    bot = createBotSafely(config.telegramBotToken);
+    bot = createBotSafely(config.telegramBotToken, localTelegram);
     if (bot) {
       // Without this, telegraf's default handler rethrows a handler error (or its 90 s
       // handlerTimeout), which stops the polling loop until retryTelegramLaunch restarts it, sets
@@ -883,10 +885,11 @@ async function launchTelegramBotWithRetry(bot: Telegraf, attempt = 0): Promise<v
     .catch((err) => retryTelegramLaunch(bot, Date.now() - launchedAt >= TELEGRAM_STABLE_POLLING_MS ? 0 : attempt, err));
 }
 
-function createBotSafely(token: string): Telegraf | null {
+function createBotSafely(token: string, local?: ReturnType<typeof localBotApi>): Telegraf | null {
   try {
-    const agent = getTelegramProxyAgent();
-    const bot = new Telegraf(token, agent ? { telegram: { agent } } : undefined);
+    const agent = local ? undefined : getTelegramProxyAgent();
+    const bot = new Telegraf(token, { telegram: local ? { apiRoot: local.url } : agent ? { agent } : undefined });
+    if (local) installLocalFileSends(bot, local.url);
     installQuietSends(bot.telegram as unknown as Parameters<typeof installQuietSends>[0]);
     return bot;
   } catch (err) {
