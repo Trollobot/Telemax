@@ -4906,6 +4906,14 @@ export function wireBridge({
       return;
     }
 
+    // A reaction in the topic means it was read: the chat counts as read in MAX up to the newest
+    // message the bridge has relayed there (its cursor) — Telegram never tells a bot about reading.
+    if (added) {
+      const mapping = await chatMapStore.getByMaxChatId(link.maxChatId).catch(() => undefined);
+      const upTo = cursorToMs(mapping?.historyBackfillCursor);
+      if (upTo != null) readReceipts.markRead(link.maxChatId, upTo);
+    }
+
     try {
       if (added) {
         await max.addReaction(link.maxChatId, link.maxMessageId, added);

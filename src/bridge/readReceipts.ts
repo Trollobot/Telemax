@@ -48,6 +48,8 @@ export interface ReadReceipts {
   load(): Promise<void>;
   /** An own message reached MAX. `peer` — the other person when the caller already knows it's a 1:1 (a dialog opened by this very message). */
   ownSend(maxChatId: unknown, telegramMessageId: number, time: unknown, peer?: number): Promise<void>;
+  /** Marks the chat read in MAX up to `mark` (a message time) — the owner reacted in its topic. */
+  markRead(maxChatId: unknown, mark: number): void;
   /** PUSH_READ_MARK. */
   onReadMark(payload: unknown): Promise<void>;
   /** Clears every 👀 the cached chat list already shows as read. Run now and then (a mark pushed while disconnected is caught here). */
@@ -102,6 +104,15 @@ export function createReadReceipts(deps: ReadReceiptDeps): ReadReceipts {
   // refusal no more marks until the bridge restarts — reading still shows, nothing else breaks.
   let markingRefused = false;
 
+  function markRead(maxChatId: unknown, mark: number): void {
+    if (markingRefused) return;
+    const chatId = String(maxChatId);
+    void deps.markChatRead(chatId, mark).catch((err) => {
+      markingRefused = true;
+      logger.warn(`Could not mark MAX chat ${chatId} read — no more read marks to MAX until a restart`, err);
+    });
+  }
+
   const findByTelegram = (telegramMessageId: number): ReadWatch | undefined => [...watches.values()].find((w) => w.telegramMessageId === telegramMessageId);
 
   /** Drops the watch and takes its 👀 off. */
@@ -133,12 +144,7 @@ export function createReadReceipts(deps: ReadReceiptDeps): ReadReceipts {
       const sentAt = markTime(time);
       if (sentAt == null) return Promise.resolve();
       // Written in the topic = read: MAX's own client marks a chat read the same way.
-      if (!markingRefused) {
-        void deps.markChatRead(chatId, sentAt).catch((err) => {
-          markingRefused = true;
-          logger.warn(`Could not mark MAX chat ${chatId} read — no more read marks to MAX until a restart`, err);
-        });
-      }
+      markRead(chatId, sentAt);
       return serial(async () => {
         if (!deps.enabled()) return;
         if ((peer ?? deps.dialogPeer(chatId)) == null) return;
@@ -159,6 +165,8 @@ export function createReadReceipts(deps: ReadReceiptDeps): ReadReceipts {
         }
       });
     },
+
+    markRead,
 
     onReadMark(payload) {
       const p = payload as { chatId?: unknown; userId?: unknown; mark?: unknown; setAsUnread?: unknown } | null;

@@ -186,4 +186,13 @@ describe('read receipts', () => {
     await rr.ownSend(DIALOG, 12, 3_000);
     expect(w.reactions.get(12)).toBe(READ_PENDING_EMOJI);
   });
+
+  it('marks a chat read on request (a reaction in its topic), with no 👀 involved', async () => {
+    const w = world();
+    const rr = track(createReadReceipts(w.deps(file)));
+    rr.markRead(DIALOG, 4_000);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(w.marked).toEqual([{ chatId: DIALOG, mark: 4_000 }]);
+    expect(w.reactions.size).toBe(0);
+  });
 });
