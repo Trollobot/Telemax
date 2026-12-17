@@ -7,6 +7,7 @@
 import { gzipSync } from 'node:zlib';
 import https from 'node:https';
 import { createReadStream } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { Agent } from 'node:http';
 import type { Telegraf } from 'telegraf';
 // undici's own FormData, not the global one: maxFetch runs on undici's fetch, and
@@ -18,6 +19,8 @@ import { maxFetch, maxFetchBig } from '../max/ca.js';
 import { createLogger } from '../logger.js';
 import { networkFailureName } from './attachments.js';
 import { isConnectFailure } from './transient.js';
+import { getLocalBotFile, localBotApi, withLocalTransfer } from '../telegram/localApi.js';
+import { TELEGRAM_BOT_DOWNLOAD_LIMIT } from './fileShare.js';
 import { getTelegramProxyAgent } from '../telegram/proxy.js';
 import { renderTgsToWebm, webpToPng } from './lottie.js';
 import { parseEnvBool } from '../env.js';
@@ -344,7 +347,21 @@ export async function uploadTelegramAttachmentToMax(
   filename = 'file',
   duration = 0,
 ): Promise<Record<string, unknown>> {
-  const buffer = await fetchTelegramFile(bot, telegramFileId);
+  const local = localBotApi();
+  if (local) {
+    return withLocalTransfer(async () => {
+      const { filePath, size } = await getLocalBotFile(bot, local, telegramFileId);
+      // The existing FILE endpoint preserves original bytes and has a long, streamed upload.
+      if (size > TELEGRAM_BOT_DOWNLOAD_LIMIT) return uploadFileFromDiskToMax(max, filePath, size, filename);
+      return uploadTelegramBufferToMax(max, await readFile(filePath), kind, filename, duration);
+    });
+  }
+  return uploadTelegramBufferToMax(max, await fetchTelegramFile(bot, telegramFileId), kind, filename, duration);
+}
+
+async function uploadTelegramBufferToMax(
+  max: MaxClient, buffer: Buffer, kind: UploadKind, filename: string, duration: number,
+): Promise<Record<string, unknown>> {
 
   if (kind === 'sticker_animated') {
     // No confirmed native MAX sticker-upload opcode — render the Lottie to a short

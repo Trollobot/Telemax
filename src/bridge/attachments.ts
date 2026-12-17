@@ -12,7 +12,8 @@ import { gzipSync } from 'node:zlib';
 import { randomBytes } from 'node:crypto';
 import type { InlineKeyboardButton, InlineKeyboardMarkup } from 'telegraf/types';
 import type { MaxClient } from '../max/client.js';
-import { maxFetch } from '../max/ca.js';
+import { LOCAL_TRANSFER_TIMEOUT_MS, LocalFileTooLargeError, streamLocalFile } from '../telegram/localApi.js';
+import { maxFetch, maxFetchBig } from '../max/ca.js';
 import { createLogger, jsonStringify, redactSecrets, safeUrl } from '../logger.js';
 import { truncateUtf16 } from './text.js';
 import { isTransientHttpStatus, isTransientMaxError, isTransientNetworkError, TransientDownloadError } from './transient.js';
@@ -184,18 +185,38 @@ export function networkFailureName(err: unknown, depth = 0): string {
 // Every URL here is a MAX-owned CDN host — hence maxFetch, which trusts the Russian state chain.
 // Throws DownloadMissError for a permanent failure (4xx, over the size cap, an error that is no
 // outage) and TransientDownloadError for one that may pass (5xx, network, timeout).
-async function downloadUrl(url: string): Promise<Buffer> {
+type DownloadResponse = Awaited<ReturnType<typeof maxFetch>>;
+async function fetchAttachment<T>(
+  url: string, consume: (response: DownloadResponse) => Promise<T>, large = false,
+): Promise<T> {
   try {
-    const res = await maxFetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+    const fetch = large ? maxFetchBig : maxFetch;
+    const res = await fetch(url, { signal: AbortSignal.timeout(large ? LOCAL_TRANSFER_TIMEOUT_MS : DOWNLOAD_TIMEOUT_MS) });
     if (!res.ok) {
       logger.error(`downloadUrl got non-OK response ${res.status} ${res.statusText} for ${safeUrl(url)}`);
+      await res.body?.cancel().catch(() => {});
       if (isTransientHttpStatus(res.status)) {
         throw new TransientDownloadError(`MAX CDN answered ${res.status}`, undefined, `не скачалось: сервер MAX ответил ошибкой ${res.status}`);
       }
       throw new DownloadMissError(`не скачалось: сервер MAX отказал (${res.status})`);
     }
+    return await consume(res);
+  } catch (err) {
+    if (err instanceof TransientDownloadError || err instanceof DownloadMissError || err instanceof LocalFileTooLargeError) throw err;
+    logger.error(`downloadUrl threw for ${safeUrl(url)}`, err);
+    const name = networkFailureName(err);
+    if (isTransientNetworkError(err)) {
+      throw new TransientDownloadError(`MAX CDN download failed: ${(err as Error).message}`, err, `не скачалось: сервер MAX не ответил${name ? ` (${name})` : ''}`);
+    }
+    throw new DownloadMissError(`не скачалось: ${name || truncateUtf16(String((err as Error)?.message ?? err), 80)}`, err);
+  }
+}
+
+async function downloadUrl(url: string): Promise<Buffer> {
+  return fetchAttachment(url, async (res) => {
     const declared = Number(res.headers.get('content-length') ?? '');
     if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+      await res.body?.cancel().catch(() => {});
       logger.error(`downloadUrl refused ${declared} bytes (limit ${MAX_DOWNLOAD_BYTES}) for ${safeUrl(url)}`);
       throw new DownloadMissError(TOO_BIG_WHY);
     }
@@ -207,15 +228,7 @@ async function downloadUrl(url: string): Promise<Buffer> {
       throw new DownloadMissError(TOO_BIG_WHY);
     }
     return buf;
-  } catch (err) {
-    if (err instanceof TransientDownloadError || err instanceof DownloadMissError) throw err;
-    logger.error(`downloadUrl threw for ${safeUrl(url)}`, err);
-    const name = networkFailureName(err);
-    if (isTransientNetworkError(err)) {
-      throw new TransientDownloadError(`MAX CDN download failed: ${(err as Error).message}`, err, `не скачалось: сервер MAX не ответил${name ? ` (${name})` : ''}`);
-    }
-    throw new DownloadMissError(`не скачалось: ${name || truncateUtf16(String((err as Error)?.message ?? err), 80)}`, err);
-  }
+  });
 }
 
 /** Runs a chat-scoped download (FILE_DOWNLOAD / VIDEO_PLAY) against the primary ids, retrying with
@@ -278,11 +291,15 @@ export async function getMaxFileUrl(att: MaxAttachment, ctx: DownloadContext): P
  * backfill can stop without moving its cursor past the file.
  */
 export async function downloadMaxAttachment(att: MaxAttachment, ctx: DownloadContext): Promise<DownloadedAttachment | null> {
+  return withDownloadRetry(att, ctx, () => downloadAttachmentOrThrow(att, ctx));
+}
+
+async function withDownloadRetry<T>(att: MaxAttachment, ctx: DownloadContext, download: () => Promise<T>): Promise<T> {
   const delays = ctx.retryDelaysMs ?? LIVE_RETRY_DELAYS_MS;
   const startedAt = Date.now();
   for (let tries = 1; ; tries++) {
     try {
-      return await downloadAttachmentOrThrow(att, ctx);
+      return await download();
     } catch (err) {
       if (!(err instanceof TransientDownloadError) || ctx.throwOnTransient) throw err;
       const pause = delays[tries - 1];
@@ -434,22 +451,36 @@ async function downloadAttachmentOrThrow(att: MaxAttachment, ctx: DownloadContex
     return { buffer, filename: `sticker_${String(att.stickerId ?? Date.now())}.png`, kind: 'photo' };
   }
 
+  const media = await downloadFileMedia(att, ctx, downloadUrl);
+  if (media) {
+    const { data: buffer, ...metadata } = media;
+    return { buffer, ...metadata };
+  }
+
+  // A photo, file, voice or video with nothing to fetch it by (MAX left the link out).
+  if (att._type === 'PHOTO' || att._type === 'FILE' || att._type === 'AUDIO' || att._type === 'VIDEO') throw new DownloadMissError(NO_LINK_WHY);
+  return null;
+}
+
+/** FILE, VIDEO and AUDIO share the same MAX URL resolution in both Bot API modes. */
+async function downloadFileMedia<T>(
+  att: MaxAttachment, ctx: DownloadContext, download: (url: string, filename: string) => Promise<T>,
+): Promise<(Omit<DownloadedAttachment, 'buffer'> & { data: T }) | null> {
   if (att._type === 'FILE' && att.fileId != null) {
     const fileId = att.fileId;
     const url = await withDownloadFallback(ctx, `FILE_DOWNLOAD fileId ${String(fileId)}`, (chatId, messageId) =>
       ctx.max.getFileDownloadUrl(chatId, messageId, fileId),
     );
     if (!url) throw new DownloadMissError(NO_LINK_WHY);
-    const buffer = await downloadUrl(url);
     // A literal quote in a filename breaks telegraf's multipart Content-Disposition — sendDocument
     // dies with "invalid json response body" (hit live 2026-08-15).
     const safeName = (att.name ?? `file_${Date.now()}`).replace(/[\r\n"\\]/g, '_');
-    return { buffer, filename: safeName, kind: 'document' };
+    return { data: await download(url, safeName), filename: safeName, kind: 'document' };
   }
 
   if (att._type === 'AUDIO' && att.url) {
-    const buffer = await downloadUrl(att.url);
-    return { buffer, filename: `voice_${String(att.audioId ?? Date.now())}.ogg`, kind: 'voice' };
+    const filename = `voice_${String(att.audioId ?? Date.now())}.ogg`;
+    return { data: await download(att.url, filename), filename, kind: 'voice' };
   }
 
   if (att._type === 'VIDEO' && att.videoId != null) {
@@ -462,13 +493,14 @@ async function downloadAttachmentOrThrow(att: MaxAttachment, ctx: DownloadContex
     const mp4Keys = Object.keys(urls)
       .filter((k) => k.startsWith('MP4_') && urls[k])
       .sort((a, b) => Number(b.slice(4)) - Number(a.slice(4)));
-    let miss: DownloadMissError | undefined;
+    let miss: DownloadMissError | LocalFileTooLargeError | undefined;
     for (const mp4Key of mp4Keys) {
       try {
-        const buffer = await downloadUrl(urls[mp4Key] as string);
-        return { buffer, filename: `video_${String(videoId)}.mp4`, kind: att.videoType === 1 ? 'video_note' : 'video', ...videoDimensions(att) };
+        const filename = `video_${String(videoId)}.mp4`;
+        const data = await download(urls[mp4Key] as string, filename);
+        return { data, filename, kind: att.videoType === 1 ? 'video_note' : 'video', ...videoDimensions(att) };
       } catch (err) {
-        if (!(err instanceof DownloadMissError)) throw err;
+        if (!(err instanceof DownloadMissError) && !(err instanceof LocalFileTooLargeError)) throw err;
         miss = err;
         logger.info(`VIDEO ${String(videoId)}: ${mp4Key} not usable — trying a lower quality`);
       }
@@ -476,9 +508,15 @@ async function downloadAttachmentOrThrow(att: MaxAttachment, ctx: DownloadContex
     throw miss ?? new DownloadMissError(NO_LINK_WHY);
   }
 
-  // A photo, file, voice or video with nothing to fetch it by (MAX left the link out).
-  if (att._type === 'PHOTO' || att._type === 'FILE' || att._type === 'AUDIO' || att._type === 'VIDEO') throw new DownloadMissError(NO_LINK_WHY);
   return null;
+}
+
+export async function downloadMaxAttachmentToDisk(att: MaxAttachment, ctx: DownloadContext, staging: string) {
+  return withDownloadRetry(att, ctx, () =>
+    downloadFileMedia(att, ctx, (url, filename) =>
+      fetchAttachment(url, (response) => streamLocalFile(response, staging, filename), true),
+    ),
+  );
 }
 
 export function describeAttachment(att: MaxAttachment): string {

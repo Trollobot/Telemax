@@ -11,9 +11,13 @@ import { cursorToMs, type ChatMapStore } from '../store/chatMapStore.js';
 import type { SettingsStore } from '../store/settingsStore.js';
 import { DEFAULT_HISTORY_DAYS, HISTORY_DAY_CHOICES, historyChoiceKeyboard, historyDaysLabel, historyDaysNotice, historyQuestionText } from './history.js';
 import { ensureTopicForMaxChat, clampTopicTitle } from '../telegram/bot.js';
+import {
+  LOCAL_FILE_LIMIT, LocalFileTooLargeError, localBotApi, localFileUri, removeLocalTransfer, withLocalTransfer,
+} from '../telegram/localApi.js';
 import { quietlyIf } from '../telegram/quiet.js';
 import {
   downloadMaxAttachment,
+  downloadMaxAttachmentToDisk,
   describeAttachment,
   DownloadMissError,
   networkFailureName,
@@ -762,7 +766,42 @@ function placeholderWhy(err: unknown): string {
   return `Telegram не принял: ${truncateUtf16(String(description), 100)}`;
 }
 
-async function sendOneAttachment(
+function sendLocalAttachment(
+  bot: Telegraf, groupId: string, att: MaxAttachment, ctx: DownloadContext, opts: AttachmentSendOpts, staging: string,
+): Promise<SentMessage | null> {
+  return withLocalTransfer(async () => {
+    const media = await downloadMaxAttachmentToDisk(att, ctx, staging);
+    if (!media) return null;
+    const source = localFileUri(media.data);
+    try {
+      if (media.kind === 'video' || media.kind === 'video_note') {
+        if (media.kind === 'video_note') {
+          try {
+            return await withFloodRetry(() => bot.telegram.sendVideoNote(groupId, source, opts));
+          } catch (error) {
+            if (!isPermanentTelegramRefusal(error)) throw error;
+          }
+        }
+        const extra = { ...opts, width: media.width, height: media.height, supports_streaming: true };
+        return await withFloodRetry(() => bot.telegram.sendVideo(groupId, source, extra));
+      }
+      if (media.kind === 'voice') {
+        try {
+          return await withFloodRetry(() => bot.telegram.sendVoice(groupId, source, opts));
+        } catch (error) {
+          if (!isPermanentTelegramRefusal(error)) throw error;
+        }
+        return await withFloodRetry(() => bot.telegram.sendAudio(groupId, source, opts));
+      }
+      return await withFloodRetry(() => bot.telegram.sendDocument(groupId, source, opts));
+    } finally {
+      // A cleanup error must not turn a successful Telegram send into an ambiguous retry.
+      await removeLocalTransfer(media.data).catch((err) => logger.error('Could not remove a local transfer', err));
+    }
+  });
+}
+
+export async function sendOneAttachment(
   bot: Telegraf,
   groupId: string,
   att: MaxAttachment,
@@ -794,17 +833,27 @@ async function sendOneAttachment(
       ? withFloodRetry(() => bot.telegram.sendContact(groupId, `+${String(phone)}`, displayName, opts))
       : withFloodRetry(() => bot.telegram.sendMessage(groupId, `👤 Контакт: ${displayName}`, opts));
   }
-  // A file the bot can't upload to Telegram goes through a download link (bigFiles.ts).
-  if (bigFileRelay && att._type === 'FILE' && Number(att.size ?? 0) > TELEGRAM_UPLOAD_LIMIT_BYTES) {
-    return bigFileRelay(att, downloadCtx, opts);
-  }
+  const local = localBotApi();
+  const limit = local ? LOCAL_FILE_LIMIT : TELEGRAM_UPLOAD_LIMIT_BYTES;
+  const knownOversized = att._type === 'FILE' && Number(att.size ?? 0) > limit;
+  if (bigFileRelay && knownOversized) return bigFileRelay(att, downloadCtx, opts);
+
   let downloaded: Awaited<ReturnType<typeof downloadMaxAttachment>>;
   try {
+    if (local && ['FILE', 'VIDEO', 'AUDIO'].includes(att._type ?? '')) {
+      if (knownOversized) throw new LocalFileTooLargeError();
+      const sent = await sendLocalAttachment(bot, groupId, att, downloadCtx, opts, local.staging);
+      if (sent) return sent;
+    }
     downloaded = await downloadMaxAttachment(att, downloadCtx);
   } catch (err) {
-    if (!(err instanceof DownloadMissError)) throw err;
-    logger.error(`MAX ${att._type ?? 'attachment'} not relayed (${err.why}) — sending its placeholder`);
-    return withFloodRetry(() => bot.telegram.sendMessage(groupId, placeholderText(att, err.why), opts));
+    if (err instanceof LocalFileTooLargeError && bigFileRelay && att._type === 'FILE') {
+      return bigFileRelay(att, downloadCtx, opts);
+    }
+    if (!(err instanceof DownloadMissError) && !(err instanceof LocalFileTooLargeError)) throw err;
+    const why = err instanceof DownloadMissError ? err.why : err.message;
+    logger.error(`MAX ${att._type ?? 'attachment'} not relayed (${why}) — sending its placeholder`);
+    return withFloodRetry(() => bot.telegram.sendMessage(groupId, placeholderText(att, why), opts));
   }
   // Bot API upload limits (50 MB, a photo 10 MB) — see telegramSendKind.
   const kind = downloaded ? telegramSendKind(downloaded.kind, downloaded.buffer.byteLength) : null;
@@ -4732,8 +4781,9 @@ export function wireBridge({
       // instead (bigFiles.ts). Fire-and-forget: the link can take a minute or two to get ready, and
       // this handler must not hold up the next update meanwhile.
       const fileFields = ctx.message as unknown as Record<string, { file_size?: number; file_name?: string } | undefined>;
+      const downloadLimit = localBotApi() ? LOCAL_FILE_LIMIT : TELEGRAM_BOT_DOWNLOAD_LIMIT;
       const tooBigKey = ['document', 'video', 'audio', 'animation', 'video_note', 'voice'].find(
-        (k) => (fileFields[k]?.file_size ?? 0) > TELEGRAM_BOT_DOWNLOAD_LIMIT,
+        (k) => (fileFields[k]?.file_size ?? 0) > downloadLimit,
       );
       if (tooBigKey) {
         const f = fileFields[tooBigKey]!;
