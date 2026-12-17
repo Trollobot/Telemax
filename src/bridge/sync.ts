@@ -35,6 +35,7 @@ import {
   type DownloadContext,
 } from './attachments.js';
 import { splitTelegramText, truncateCodePoints, truncateUtf16, MAX_TEXT_LIMIT, TELEGRAM_CAPTION_LIMIT, TELEGRAM_TEXT_LIMIT } from './text.js';
+import { editableMediaId, OutgoingEdits } from './outgoingEdits.js';
 import { nativeStickersEnabled, uploadTelegramAttachmentToMax, wasZipped } from './upload.js';
 import { FileShare, fileShareOptionsFromEnv, TELEGRAM_BOT_DOWNLOAD_LIMIT } from './fileShare.js';
 import { createBigFiles } from './bigFiles.js';
@@ -2019,11 +2020,11 @@ export function wireBridge({
 
   const topicLine = createTopicLine();
   const topicPlaces = new WeakMap<object, { prev: Promise<void>; release: () => void }>();
-  // Every message of a topic takes its place in the topic's line on the way in, before any await, and
+  // Every message or edit takes its place in the topic's line on the way in, before any await, and
   // keeps it until everything it went through is done; the relay to MAX waits for the places ahead
-  // (see the 'message' handler below).
+  // (see the 'message' and 'edited_message' handlers below).
   bot.use(async (ctx, next) => {
-    const topicId = ctx.message && String(ctx.chat?.id) === targetGroupId ? ctx.message.message_thread_id : undefined;
+    const topicId = String(ctx.chat?.id) === targetGroupId ? (ctx.message ?? ctx.editedMessage)?.message_thread_id : undefined;
     if (!topicId) return next();
     const place = topicLine.take(topicId);
     topicPlaces.set(ctx, place);
@@ -2259,6 +2260,18 @@ export function wireBridge({
   let lastOutAt: number | null = null;
   const outgoingCids = new RecentCids();
   const messageLinks = new MessageLinkStore();
+  const outgoingEdits = new OutgoingEdits(targetGroupId);
+  async function rememberEditable(link: MessageLink, accountId: number | null, attachment?: Record<string, unknown>, mediaId?: string): Promise<void> {
+    if (accountId == null || !link.telegramTopicId) return;
+    try {
+      await outgoingEdits.remember({
+        accountId, chatId: String(link.maxChatId), topicId: link.telegramTopicId,
+        telegramId: link.telegramMessageId, maxId: link.maxMessageId, attachment, mediaId,
+      });
+    } catch {
+      logger.warn('Could not save an outgoing edit link');
+    }
+  }
   const pollLinks = new PollLinkStore();
   // True while /reboot or /kill wipes the group: queued chat jobs return at once, pushes are dropped
   // and deleted topics are not restored, or the wipe would recreate topics as fast as it deletes them.
@@ -4594,6 +4607,7 @@ export function wireBridge({
       // failing at once — one sent 0.6 s before the reconnect failed live (prod, 2026-10-16). Not
       // longer: Telegraf takes the next updates only after this one.
       if (max.isLoggedIn === false && !(await max.waitForLogin(MAX_RECONNECT_WAIT_MS))) throw new MaxUnavailableError();
+      const maxAccountId = getMyAccountId();
       // PENDING dialog (see ChatMapping.pendingUserId): the FIRST message opens the real 1:1 via
       // max.sendToNewDialog, and the pending mapping is rewritten into a real one. MAX needs
       // non-empty text for a first message; media go in follow-ups once the dialog exists.
@@ -4649,6 +4663,7 @@ export function wireBridge({
           `Opened new MAX 1:1 dialog ${String(opened.chatId)} with user ${mapping.pendingUserId} (topic ${topicId})`,
         );
         await sendMorePieces(opened.chatId, morePieces, link);
+        if (morePieces.length === 0) await rememberEditable(link, maxAccountId);
         return;
       }
 
@@ -4725,6 +4740,7 @@ export function wireBridge({
         messageLinks.add(link);
         copyToBroadcasts(messageId, time);
         await sendMorePieces(mapping.maxChatId, morePieces, link);
+        if (morePieces.length === 0) await rememberEditable(link, maxAccountId);
         return;
       }
 
@@ -4819,7 +4835,10 @@ export function wireBridge({
         void max.removeRecentSticker(nativeStickerId).catch((err) => logger.warn('Could not take the sticker out of MAX «недавние»', err));
       }
       rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
-      messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
+      const link = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
+      messageLinks.add(link);
+      const mediaId = editableMediaId(ctx.message);
+      if (mediaId) await rememberEditable(link, maxAccountId, attach, mediaId);
       copyToBroadcasts(messageId, time);
       // MAX refused the file itself and got a .zip of it (upload.ts) — the sender should know why.
       if (wasZipped(attach)) {
@@ -4846,18 +4865,21 @@ export function wireBridge({
   });
 
   bot.on('edited_message', async (ctx) => {
-    const topicId = ctx.editedMessage.message_thread_id;
+    const edited = ctx.editedMessage;
+    const topicId = edited.message_thread_id;
     if (!topicId) return;
+    await topicPlaces.get(ctx)?.prev;
+    const accountId = getMyAccountId();
+    if (accountId == null || !max.isLoggedIn) return;
     const mapping = await chatMapStore.getByTopicId(topicId);
-    if (!mapping) return;
-    const link = messageLinks.getByTelegram(ctx.editedMessage.message_id);
-    if (!link) return;
-    const newText = (ctx.editedMessage as { text?: string; caption?: string }).text ?? (ctx.editedMessage as { caption?: string }).caption;
-    if (newText == null) return;
+    if (!mapping || mapping.banned) return;
     try {
-      await max.editMessage(mapping.maxChatId, link.maxMessageId, newText);
+      await outgoingEdits.relay(accountId, mapping.maxChatId, edited,
+        async (chatId, id, text, attachments) => {
+          if (getMyAccountId() === accountId && max.isLoggedIn) await max.editMessage(chatId, id, text, attachments);
+        });
     } catch (err) {
-      logger.error('Failed to relay Telegram edit to MAX', err);
+      logger.error('Failed to relay Telegram edit to MAX', err instanceof Error ? err.name : undefined);
     }
   });
 
