@@ -98,6 +98,10 @@ export function createReadReceipts(deps: ReadReceiptDeps): ReadReceipts {
       .catch((err) => logger.error('Failed to save the read watches', err));
   };
 
+  // A refused CHAT_MARK costs the MAX connection (MAX drops it on a validation error): after one
+  // refusal no more marks until the bridge restarts — reading still shows, nothing else breaks.
+  let markingRefused = false;
+
   const findByTelegram = (telegramMessageId: number): ReadWatch | undefined => [...watches.values()].find((w) => w.telegramMessageId === telegramMessageId);
 
   /** Drops the watch and takes its 👀 off. */
@@ -129,7 +133,12 @@ export function createReadReceipts(deps: ReadReceiptDeps): ReadReceipts {
       const sentAt = markTime(time);
       if (sentAt == null) return Promise.resolve();
       // Written in the topic = read: MAX's own client marks a chat read the same way.
-      void deps.markChatRead(chatId, sentAt).catch((err) => logger.warn(`Could not mark MAX chat ${chatId} read`, err));
+      if (!markingRefused) {
+        void deps.markChatRead(chatId, sentAt).catch((err) => {
+          markingRefused = true;
+          logger.warn(`Could not mark MAX chat ${chatId} read — no more read marks to MAX until a restart`, err);
+        });
+      }
       return serial(async () => {
         if (!deps.enabled()) return;
         if ((peer ?? deps.dialogPeer(chatId)) == null) return;

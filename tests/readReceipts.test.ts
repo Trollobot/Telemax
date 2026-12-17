@@ -165,4 +165,25 @@ describe('read receipts', () => {
     expect(markTime(null)).toBeUndefined();
     expect(markTime('x')).toBeUndefined();
   });
+
+  it('stops marking chats read after MAX refused once (a refusal costs the connection)', async () => {
+    const w = world();
+    let calls = 0;
+    const rr = track(
+      createReadReceipts({
+        ...w.deps(file),
+        markChatRead: async () => {
+          calls++;
+          throw new Error('Ошибка валидации');
+        },
+      }),
+    );
+    await rr.ownSend(GROUP, 10, 1_000);
+    await new Promise((r) => setTimeout(r, 0));
+    await rr.ownSend(GROUP, 11, 2_000);
+    expect(calls).toBe(1);
+    // the 👀 side carries on
+    await rr.ownSend(DIALOG, 12, 3_000);
+    expect(w.reactions.get(12)).toBe(READ_PENDING_EMOJI);
+  });
 });

@@ -2356,11 +2356,7 @@ export function wireBridge({
     setReaction: async (telegramMessageId, emoji) => {
       await bot.telegram.setMessageReaction(targetGroupId, telegramMessageId, emoji ? [{ type: 'emoji', emoji: emoji as TelegramEmoji }] : []);
     },
-    // Watches key chats by string; MAX wants the id as a number (BigInt past 2^53, as chat ids come in).
-    markChatRead: (maxChatId, mark) => {
-      const n = Number(maxChatId);
-      return max.markChatRead(Number.isSafeInteger(n) ? n : BigInt(maxChatId), mark);
-    },
+    markChatRead: (maxChatId, mark) => max.markChatRead(maxChatId, mark),
     dialogPeer,
     cachedReadMark: (maxChatId, userId) => {
       const chat = getChats().find((c) => c && typeof c === 'object' && String((c as { id?: unknown }).id) === maxChatId) as

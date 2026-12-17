@@ -1336,7 +1336,9 @@ export class MaxClient extends EventEmitter {
 
   /** Marks `chatId` read up to `mark` (a message time, ms) — what MAX's own client does as the chat is read. */
   async markChatRead(chatId: unknown, mark: number): Promise<void> {
-    const { dir, payload } = await this.request(OPCODES.CHAT_MARK, { type: 'READ_MESSAGE', chatId, mark });
+    // Both int64 on MAX's side: a plain JS number this large goes out as a float, and MAX answers
+    // «Ошибка валидации» and drops the connection (seen live 2026-12-17).
+    const { dir, payload } = await this.request(OPCODES.CHAT_MARK, { type: 'READ_MESSAGE', chatId: toChatId(chatId), mark: BigInt(Math.trunc(mark)) });
     if (dir === DIR.ERR) throw new Error(describeAuthError(payload, 'CHAT_MARK failed'));
   }
 
