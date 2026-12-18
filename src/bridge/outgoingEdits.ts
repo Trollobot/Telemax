@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { createLogger } from '../logger.js';
 import { MAX_TEXT_LIMIT } from './text.js';
+
+const logger = createLogger('outgoing-edits');
 
 type Link = {
   accountId: number;
@@ -28,6 +31,12 @@ type Edit = EditableMedia & {
   caption?: string;
 };
 type EditRequest = (chatId: string, messageId: bigint, text: string, attachments: Record<string, unknown>[]) => Promise<void>;
+
+/**
+ * What became of an edit: `edited` went to MAX; `unlinked` — the index has no such message (the
+ * caller may still know it from this run); anything else names why a linked message was left alone.
+ */
+export type EditOutcome = 'edited' | 'unlinked' | 'mismatch' | 'media-replaced' | 'too-long' | 'not-editable';
 
 export function editableMediaId(message: EditableMedia & { message_id: number }): string | undefined {
   return message.photo?.at(-1)?.file_unique_id
@@ -67,75 +76,118 @@ function wireAttachment(handle: Record<string, unknown>): Record<string, unknown
   return attach;
 }
 
-/** An edit-only index. Loading it cannot re-arm deletion probes, reactions, or message relay. */
+/** A link as stored, rebuilt from known fields only — anything else in the file is dropped. */
+function normalizeLink(raw: unknown): Link | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const link = raw as Record<string, unknown>;
+  const { accountId, chatId, topicId, telegramId, mediaId } = link;
+  const maxId = integerId(link.maxId);
+  if (!Number.isSafeInteger(accountId) || !Number.isSafeInteger(topicId) || !Number.isSafeInteger(telegramId)) return undefined;
+  if (typeof chatId !== 'string' || integerId(chatId) === undefined || maxId === undefined) return undefined;
+  const base = { accountId: accountId as number, chatId, topicId: topicId as number, telegramId: telegramId as number, maxId };
+  if (link.attachment == null) return base;
+  const attachment = typeof link.attachment === 'object' ? attachmentHandle(link.attachment as Record<string, unknown>) : undefined;
+  if (!attachment || typeof mediaId !== 'string' || !mediaId) return undefined;
+  return { ...base, attachment, mediaId };
+}
+
+/**
+ * An edit-only index of what this bridge sent to MAX, kept on disk so a Telegram edit still reaches
+ * MAX after a restart. Loading it cannot re-arm deletion probes, reactions, or message relay.
+ * Changes are kept in memory at once and written out in one go a moment later — a burst of sends
+ * costs one write, and a send never waits for the disk. An unreadable file is set aside as
+ * `*.corrupt` and the index starts empty, so a torn write can't switch edits off for good.
+ */
 export class OutgoingEdits {
   private entries = new Map<number, Link>();
   private readonly loaded: Promise<void>;
-  private writes = Promise.resolve();
+  private flushTimer: NodeJS.Timeout | null = null;
+  private writes: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly groupId: string,
     private readonly file = path.join(process.cwd(), '.data', 'outgoing-edits.json'),
     private readonly capacity = 2000,
+    private readonly flushDelayMs = 1000,
   ) {
     this.loaded = this.load();
-    void this.loaded.catch(() => undefined);
   }
 
   private async load(): Promise<void> {
-    let data: { version: number; groupId: string; links: Link[] };
+    let raw: string;
     try {
-      data = JSON.parse(await readFile(this.file, 'utf8'));
+      raw = await readFile(this.file, 'utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') logger.warn(`Could not read ${this.file}: ${(error as Error).message} — edits of earlier messages won't reach MAX`);
+      return;
     }
-    if (data.version !== 1 || !Array.isArray(data.links)) throw new Error('Invalid outgoing edit index');
-    if (data.groupId !== this.groupId) return;
-    for (const link of data.links.slice(-this.capacity)) {
-      if (link && Number.isSafeInteger(link.telegramId)) this.entries.set(link.telegramId, link);
-    }
-  }
-
-  async remember(link: Link): Promise<void> {
-    const maxId = integerId(link.maxId);
-    const attachment = link.attachment && attachmentHandle(link.attachment);
-    if (maxId == null || (link.attachment && (!attachment || !link.mediaId))) return;
-    const operation = this.writes.then(async () => {
-      await this.loaded;
-      const next = new Map(this.entries);
-      next.delete(link.telegramId);
-      next.set(link.telegramId, { ...link, maxId, attachment });
-      while (next.size > this.capacity) next.delete(next.keys().next().value!);
-      await mkdir(path.dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(temporary, JSON.stringify({ version: 1, groupId: this.groupId, links: [...next.values()] }), { mode: 0o600, flag: 'wx' });
-        await rename(temporary, this.file);
-      } finally {
-        await rm(temporary, { force: true });
+    try {
+      const data = JSON.parse(raw) as { version?: unknown; groupId?: unknown; links?: unknown } | null;
+      if (!data || data.version !== 1 || !Array.isArray(data.links)) throw new Error('unknown format');
+      if (data.groupId !== this.groupId) return;
+      for (const item of data.links.slice(-this.capacity)) {
+        const link = normalizeLink(item);
+        if (link) this.entries.set(link.telegramId, link);
       }
-      this.entries = next;
-    });
-    this.writes = operation.catch(() => undefined);
-    return operation;
+    } catch (error) {
+      logger.warn(`${this.file} is unreadable (${(error as Error).message}) — set aside as .corrupt, starting a new one`);
+      await rename(this.file, `${this.file}.corrupt`).catch(() => undefined);
+    }
   }
 
-  async relay(accountId: number, chatId: string, edit: Edit, request: EditRequest): Promise<void> {
-    if (String(edit.chat.id) !== this.groupId) return;
+  async remember(raw: Link): Promise<void> {
+    const link = normalizeLink(raw);
+    if (!link) return;
     await this.loaded;
-    await this.writes;
+    this.entries.delete(link.telegramId);
+    this.entries.set(link.telegramId, link);
+    while (this.entries.size > this.capacity) this.entries.delete(this.entries.keys().next().value!);
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => void this.flush(), this.flushDelayMs);
+    this.flushTimer.unref?.();
+  }
+
+  /** Writes the index out now (also what the timer does); resolves when it is on disk. Never rejects. */
+  flush(): Promise<void> {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    this.writes = this.writes.then(() => this.write()).catch((error) => {
+      logger.warn(`Could not save ${this.file}: ${(error as Error).message}`);
+    });
+    return this.writes;
+  }
+
+  private async write(): Promise<void> {
+    await this.loaded;
+    const body = JSON.stringify({ version: 1, groupId: this.groupId, links: [...this.entries.values()] });
+    await mkdir(path.dirname(this.file), { recursive: true });
+    const temporary = `${this.file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, body, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, this.file);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+
+  async relay(accountId: number, chatId: string, edit: Edit, request: EditRequest): Promise<EditOutcome> {
+    if (String(edit.chat.id) !== this.groupId) return 'unlinked';
+    await this.loaded;
     const link = this.entries.get(edit.message_id);
-    if (!link || link.accountId !== accountId || link.chatId !== chatId || link.topicId !== edit.message_thread_id) return;
-    const maxId = integerId(link.maxId);
-    if (maxId == null) return;
+    if (!link) return 'unlinked';
+    if (link.accountId !== accountId || link.chatId !== String(chatId) || link.topicId !== edit.message_thread_id) return 'mismatch';
+    const maxId = BigInt(link.maxId as string);
 
     if (link.attachment) {
-      const handle = attachmentHandle(link.attachment);
-      if (!handle || !link.mediaId || editableMediaId(edit) !== link.mediaId) return;
-      await request(chatId, BigInt(maxId), edit.caption ?? '', [wireAttachment(handle)]);
-    } else if (typeof edit.text === 'string' && edit.text.length <= MAX_TEXT_LIMIT && !editableMediaId(edit)) {
-      await request(chatId, BigInt(maxId), edit.text, []);
+      if (editableMediaId(edit) !== link.mediaId) return 'media-replaced';
+      const caption = edit.caption ?? '';
+      if (caption.length > MAX_TEXT_LIMIT) return 'too-long';
+      await request(link.chatId, maxId, caption, [wireAttachment(link.attachment)]);
+      return 'edited';
     }
+    if (typeof edit.text !== 'string' || editableMediaId(edit)) return 'not-editable';
+    if (edit.text.length > MAX_TEXT_LIMIT) return 'too-long';
+    await request(link.chatId, maxId, edit.text, []);
+    return 'edited';
   }
 }

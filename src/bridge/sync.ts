@@ -35,7 +35,7 @@ import {
   type DownloadContext,
 } from './attachments.js';
 import { splitTelegramText, truncateCodePoints, truncateUtf16, MAX_TEXT_LIMIT, TELEGRAM_CAPTION_LIMIT, TELEGRAM_TEXT_LIMIT } from './text.js';
-import { editableMediaId, OutgoingEdits } from './outgoingEdits.js';
+import { editableMediaId, OutgoingEdits, type EditOutcome } from './outgoingEdits.js';
 import { nativeStickersEnabled, uploadTelegramAttachmentToMax, wasZipped } from './upload.js';
 import { FileShare, fileShareOptionsFromEnv, TELEGRAM_BOT_DOWNLOAD_LIMIT } from './fileShare.js';
 import { createBigFiles } from './bigFiles.js';
@@ -4869,19 +4869,40 @@ export function wireBridge({
     const topicId = edited.message_thread_id;
     if (!topicId) return;
     await topicPlaces.get(ctx)?.prev;
-    const accountId = getMyAccountId();
-    if (accountId == null || !max.isLoggedIn) return;
     const mapping = await chatMapStore.getByTopicId(topicId);
     if (!mapping || mapping.banned) return;
+    // Like a new message (see the 'message' handler): an edit made while MAX reconnects waits for it
+    // rather than being lost without a trace.
+    if (max.isLoggedIn === false && !(await max.waitForLogin(MAX_RECONNECT_WAIT_MS))) {
+      logger.warn(`TG -> MAX: edit of message ${edited.message_id} not relayed — MAX is not connected`);
+      return;
+    }
+    const accountId = getMyAccountId();
     try {
-      await outgoingEdits.relay(accountId, mapping.maxChatId, edited,
+      let outcome: EditOutcome = accountId == null ? 'unlinked' : await outgoingEdits.relay(accountId, mapping.maxChatId, edited,
         async (chatId, id, text, attachments) => {
-          if (getMyAccountId() === accountId && max.isLoggedIn) await max.editMessage(chatId, id, text, attachments);
+          if (getMyAccountId() !== accountId) throw new Error('the MAX account changed');
+          await max.editMessage(chatId, id, text, attachments);
         });
+      // Not in the saved index (sent before it existed, a text MAX got in pieces, a big file sent by
+      // link): a plain text edit still goes by this run's links, as before 1.4.10.
+      if (outcome === 'unlinked') outcome = await relayTextEditFromMemory(mapping.maxChatId, edited);
+      if (outcome === 'edited') logger.info(`TG -> MAX: edit of message ${edited.message_id} relayed`);
+      else if (outcome !== 'unlinked') logger.info(`TG -> MAX: edit of message ${edited.message_id} not relayed (${outcome})`);
     } catch (err) {
-      logger.error('Failed to relay Telegram edit to MAX', err instanceof Error ? err.name : undefined);
+      logger.error(`Failed to relay Telegram edit of message ${edited.message_id} to MAX`, err);
     }
   });
+
+  async function relayTextEditFromMemory(maxChatId: unknown, edited: { message_id: number; text?: string; caption?: string }): Promise<EditOutcome> {
+    const link = messageLinks.getByTelegram(edited.message_id);
+    if (!link?.outgoing || link.telegramMessageId !== edited.message_id || String(link.maxChatId) !== String(maxChatId)) return 'unlinked';
+    // A caption needs the attachment's upload handle, which only the saved index has.
+    if (typeof edited.text !== 'string') return 'not-editable';
+    if (edited.text.length > MAX_TEXT_LIMIT) return 'too-long';
+    await max.editMessage(maxChatId, link.maxMessageId, edited.text);
+    return 'edited';
+  }
 
   // 👎 is the only one of the user's requested delete-emojis (🗑/❌/👎) that Telegram
   // actually accepts as a reaction — 🗑 and ❌ return REACTION_INVALID (confirmed live
