@@ -1042,8 +1042,8 @@ export class MaxClient extends EventEmitter {
   }
 
   /** `messageId` must be the genuine MAX integer id (BigInt) — see opcodes.ts for the type pitfall across these three calls. */
-  async editMessage(chatId: unknown, messageId: unknown, text: string): Promise<void> {
-    const { dir, payload } = await this.request(OPCODES.MSG_EDIT, { chatId: toChatId(chatId), messageId, text, elements: [], attachments: [] });
+  async editMessage(chatId: unknown, messageId: unknown, text: string, attachments: Record<string, unknown>[] = []): Promise<void> {
+    const { dir, payload } = await this.request(OPCODES.MSG_EDIT, { chatId: toChatId(chatId), messageId, text, elements: [], attachments });
     if (dir === DIR.ERR) throw new Error(describeAuthError(payload, 'MSG_EDIT failed'));
   }
 
