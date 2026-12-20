@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -51,6 +51,34 @@ describe('Telegram edits after a bridge restart', () => {
     const stored = await readFile(file, 'utf8');
     expect(stored).not.toContain('Подпись');
     expect(stored).not.toContain('https://');
+  });
+
+  it('orders a clear after pending writes and only keeps links written after it', async () => {
+    await new OutgoingEdits('-100200', file).remember(original);
+    const index = new OutgoingEdits('-100200', file);
+    const pending = index.remember({ ...original, telegramId: 43 });
+    const clearing = index.clear();
+    const request = vi.fn(async () => {});
+    const reading = index.relay(7, '-41', edited, request);
+    const newLink = index.remember({ ...original, telegramId: 44 });
+    await Promise.all([pending, clearing, reading, newLink]);
+
+    const restarted = new OutgoingEdits('-100200', file);
+    await restarted.relay(7, '-41', edited, request);
+    await restarted.relay(7, '-41', { ...edited, message_id: 43 }, request);
+    expect(request).not.toHaveBeenCalled();
+    await restarted.relay(7, '-41', { ...edited, message_id: 44 }, request);
+    expect(request).toHaveBeenCalledExactlyOnceWith('-41', original.maxId, edited.text, []);
+  });
+
+  it('can clear after a bad index load and save again', async () => {
+    await writeFile(file, '{');
+    const index = new OutgoingEdits('-100200', file);
+    await index.clear();
+    await index.remember(original);
+    const request = vi.fn(async () => {});
+    await new OutgoingEdits('-100200', file).relay(7, '-41', edited, request);
+    expect(request).toHaveBeenCalledExactlyOnceWith('-41', original.maxId, edited.text, []);
   });
 
   it('ignores a different account, group, chat, topic, unlinked message or replaced attachment', async () => {

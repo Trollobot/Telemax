@@ -70,7 +70,7 @@ function wireAttachment(handle: Record<string, unknown>): Record<string, unknown
 /** An edit-only index. Loading it cannot re-arm deletion probes, reactions, or message relay. */
 export class OutgoingEdits {
   private entries = new Map<number, Link>();
-  private readonly loaded: Promise<void>;
+  private loaded: Promise<void>;
   private writes = Promise.resolve();
 
   constructor(
@@ -97,11 +97,28 @@ export class OutgoingEdits {
     }
   }
 
+  private enqueueWrite(update: () => Promise<void>): Promise<void> {
+    const operation = this.writes.then(update);
+    this.writes = operation.catch(() => undefined);
+    return operation;
+  }
+
+  /** Remove the index behind any writes already queued, including the initial load. */
+  clear(): Promise<void> {
+    return this.enqueueWrite(async () => {
+      // An explicit wipe can remove an unreadable index, too.
+      await this.loaded.catch(() => undefined);
+      await rm(this.file, { force: true });
+      this.entries.clear();
+      this.loaded = Promise.resolve();
+    });
+  }
+
   async remember(link: Link): Promise<void> {
     const maxId = integerId(link.maxId);
     const attachment = link.attachment && attachmentHandle(link.attachment);
     if (maxId == null || (link.attachment && (!attachment || !link.mediaId))) return;
-    const operation = this.writes.then(async () => {
+    return this.enqueueWrite(async () => {
       await this.loaded;
       const next = new Map(this.entries);
       next.delete(link.telegramId);
@@ -117,14 +134,12 @@ export class OutgoingEdits {
       }
       this.entries = next;
     });
-    this.writes = operation.catch(() => undefined);
-    return operation;
   }
 
   async relay(accountId: number, chatId: string, edit: Edit, request: EditRequest): Promise<void> {
     if (String(edit.chat.id) !== this.groupId) return;
-    await this.loaded;
     await this.writes;
+    await this.loaded;
     const link = this.entries.get(edit.message_id);
     if (!link || link.accountId !== accountId || link.chatId !== chatId || link.topicId !== edit.message_thread_id) return;
     const maxId = integerId(link.maxId);
