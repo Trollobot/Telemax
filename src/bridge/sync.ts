@@ -2261,8 +2261,11 @@ export function wireBridge({
   const outgoingCids = new RecentCids();
   const messageLinks = new MessageLinkStore();
   const outgoingEdits = new OutgoingEdits(targetGroupId);
-  async function rememberEditable(link: MessageLink, accountId: number | null, attachment?: Record<string, unknown>, mediaId?: string): Promise<void> {
-    if (accountId == null || !link.telegramTopicId) return;
+  // A send can outlive a topic wipe (/reboot, /kill): only one that started under the current set of
+  // topics is saved, or a late one would put a link back into the index the wipe just cleared.
+  let editGeneration = 0;
+  async function rememberEditable(generation: number | undefined, link: MessageLink, accountId: number | null, attachment?: Record<string, unknown>, mediaId?: string): Promise<void> {
+    if (wiping || generation !== editGeneration || accountId == null || !link.telegramTopicId) return;
     try {
       await outgoingEdits.remember({
         accountId, chatId: String(link.maxChatId), topicId: link.telegramTopicId,
@@ -2447,8 +2450,9 @@ export function wireBridge({
     if (dropped > 0) logger.info(`Forgot ${dropped} message link(s) of MAX chat ${String(maxChatId)} — its topic is going away`);
   }
 
-  /** Forgets ALL links — /reboot and /kill, before their topic-deletion loop. */
-  function forgetAllLinks(): void {
+  /** Forgets ALL links — /reboot and /kill, before their topic-deletion loop. The saved edit index goes too (/logout keeps it). */
+  async function forgetAllLinks(): Promise<void> {
+    await outgoingEdits.clear();
     messageLinks.clear();
     pollLinks.clear();
     lastRelayedReaction.clear();
@@ -4318,6 +4322,7 @@ export function wireBridge({
         // Stop everything that writes topics first (a history sync, a topic restore) and hold new
         // syncs off, or the old run keeps refilling the topics being deleted.
         wiping = true;
+        editGeneration++;
         releaseSync = await suspendChatSync();
         // Then every chat queue drains: a live push that passed its `wiping` check just before may
         // still be creating its topic, and its mapping would land after the snapshot below.
@@ -4328,14 +4333,14 @@ export function wireBridge({
           logger.error(`Failed to post the ${command} start notice`, err),
         );
         // Links BEFORE the topics (see MessageLinkStore.removeByChat) — the deletion loop is slow.
-        forgetAllLinks();
+        await forgetAllLinks();
         for (const mapping of mappings) {
           await deleteTopic(mapping.telegramTopicId, command);
           await sleep(TOPIC_DELETE_DELAY_MS);
         }
         // Again after the loop: the Telegram -> MAX relay keeps running during the wipe and may have
         // linked a message written into a topic not yet deleted. Before the map goes.
-        forgetAllLinks();
+        await forgetAllLinks();
         await chatMapStore.clear();
         // The fill that follows starts from scratch: «📜 Сколько истории перенести?» is due again.
         historyAskAgain = true;
@@ -4542,6 +4547,7 @@ export function wireBridge({
   bot.on('message', async (ctx) => {
     const topicId = ctx.message.message_thread_id;
     if (!topicId) return;
+    const generation = wiping ? undefined : editGeneration;
     // In the order written. Telegraf runs a batch of updates side by side: three messages that waited
     // for MAX to reconnect together woke up in any order — «1-2-3» reached MAX as «2-1-3» (test,
     // 2026-11-19). A video ahead in the topic now holds the text behind it, as in Telegram itself.
@@ -4663,7 +4669,7 @@ export function wireBridge({
           `Opened new MAX 1:1 dialog ${String(opened.chatId)} with user ${mapping.pendingUserId} (topic ${topicId})`,
         );
         await sendMorePieces(opened.chatId, morePieces, link);
-        if (morePieces.length === 0) await rememberEditable(link, maxAccountId);
+        if (morePieces.length === 0) await rememberEditable(generation, link, maxAccountId);
         return;
       }
 
@@ -4740,7 +4746,7 @@ export function wireBridge({
         messageLinks.add(link);
         copyToBroadcasts(messageId, time);
         await sendMorePieces(mapping.maxChatId, morePieces, link);
-        if (morePieces.length === 0) await rememberEditable(link, maxAccountId);
+        if (morePieces.length === 0) await rememberEditable(generation, link, maxAccountId);
         return;
       }
 
@@ -4838,7 +4844,7 @@ export function wireBridge({
       const link = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
       messageLinks.add(link);
       const mediaId = editableMediaId(ctx.message);
-      if (mediaId) await rememberEditable(link, maxAccountId, attach, mediaId);
+      if (mediaId) await rememberEditable(generation, link, maxAccountId, attach, mediaId);
       copyToBroadcasts(messageId, time);
       // MAX refused the file itself and got a .zip of it (upload.ts) — the sender should know why.
       if (wasZipped(attach)) {
@@ -4867,7 +4873,8 @@ export function wireBridge({
   bot.on('edited_message', async (ctx) => {
     const edited = ctx.editedMessage;
     const topicId = edited.message_thread_id;
-    if (!topicId) return;
+    if (!topicId || wiping) return;
+    const generation = editGeneration;
     await topicPlaces.get(ctx)?.prev;
     const mapping = await chatMapStore.getByTopicId(topicId);
     if (!mapping || mapping.banned) return;
@@ -4881,6 +4888,7 @@ export function wireBridge({
     try {
       let outcome: EditOutcome = accountId == null ? 'unlinked' : await outgoingEdits.relay(accountId, mapping.maxChatId, edited,
         async (chatId, id, text, attachments) => {
+          if (wiping || generation !== editGeneration) throw new Error('the topics were wiped');
           if (getMyAccountId() !== accountId) throw new Error('the MAX account changed');
           await max.editMessage(chatId, id, text, attachments);
         });

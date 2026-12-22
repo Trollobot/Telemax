@@ -147,6 +147,18 @@ export class OutgoingEdits {
     this.flushTimer.unref?.();
   }
 
+  /** Forgets every link and removes the file — /reboot and /kill. A send remembered after this call is kept. */
+  async clear(): Promise<void> {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    await this.loaded;
+    this.entries.clear();
+    this.writes = this.writes.then(() => rm(this.file, { force: true })).catch((error) => {
+      logger.warn(`Could not remove ${this.file}: ${(error as Error).message}`);
+    });
+    await this.writes;
+  }
+
   /** Writes the index out now (also what the timer does); resolves when it is on disk. Never rejects. */
   flush(): Promise<void> {
     if (this.flushTimer) clearTimeout(this.flushTimer);

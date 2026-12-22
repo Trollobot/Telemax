@@ -118,4 +118,28 @@ describe('Telegram edits after a bridge restart', () => {
     expect(await new OutgoingEdits('-100200', file).relay(7, '-41', edit, request)).toBe('too-long');
     expect(request).not.toHaveBeenCalled();
   });
+
+  it('clears behind a pending send and keeps only links remembered after it', async () => {
+    await saved('-100200', file, original);
+    const index = new OutgoingEdits('-100200', file);
+    const pending = index.remember({ ...original, telegramId: 43 });
+    const clearing = index.clear();
+    const newLink = index.remember({ ...original, telegramId: 44 });
+    await Promise.all([pending, clearing, newLink]);
+    await index.flush();
+    const request = vi.fn(async () => {});
+    const restarted = new OutgoingEdits('-100200', file);
+    expect(await restarted.relay(7, '-41', edited, request)).toBe('unlinked');
+    expect(await restarted.relay(7, '-41', { ...edited, message_id: 43 }, request)).toBe('unlinked');
+    expect(await restarted.relay(7, '-41', { ...edited, message_id: 44 }, request)).toBe('edited');
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it('a clear cancels a pending write, so the cleared links do not come back', async () => {
+    const index = new OutgoingEdits('-100200', file, 2000, 20);
+    await index.remember(original);
+    await index.clear();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect(readFile(file, 'utf8')).rejects.toThrow();
+  });
 });
