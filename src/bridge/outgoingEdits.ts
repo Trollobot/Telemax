@@ -92,8 +92,9 @@ function normalizeLink(raw: unknown): Link | undefined {
 }
 
 /**
- * An edit-only index of what this bridge sent to MAX, kept on disk so a Telegram edit still reaches
- * MAX after a restart. Loading it cannot re-arm deletion probes, reactions, or message relay.
+ * An index of what this bridge sent to MAX, kept on disk so a Telegram edit, a 👎 or a /delete still
+ * reaches MAX after a restart. Only those explicit actions read it: loading it cannot re-arm deletion
+ * probes, reactions, or message relay.
  * Changes are kept in memory at once and written out in one go a moment later — a burst of sends
  * costs one write, and a send never waits for the disk. An unreadable file is set aside as
  * `*.corrupt` and the index starts empty, so a torn write can't switch edits off for good.
@@ -142,6 +143,10 @@ export class OutgoingEdits {
     this.entries.delete(link.telegramId);
     this.entries.set(link.telegramId, link);
     while (this.entries.size > this.capacity) this.entries.delete(this.entries.keys().next().value!);
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush(): void {
     if (this.flushTimer) return;
     this.flushTimer = setTimeout(() => void this.flush(), this.flushDelayMs);
     this.flushTimer.unref?.();
@@ -180,6 +185,20 @@ export class OutgoingEdits {
     } finally {
       await rm(temporary, { force: true });
     }
+  }
+
+  /** The MAX message a Telegram message became, if this account sent it — for a 👎 or a /delete after a restart. */
+  async find(accountId: number, telegramId: number): Promise<{ chatId: string; topicId: number; maxId: bigint } | undefined> {
+    await this.loaded;
+    const link = this.entries.get(telegramId);
+    if (!link || link.accountId !== accountId) return undefined;
+    return { chatId: link.chatId, topicId: link.topicId, maxId: BigInt(link.maxId as string) };
+  }
+
+  /** Drops one message — it was deleted. */
+  async forget(telegramId: number): Promise<void> {
+    await this.loaded;
+    if (this.entries.delete(telegramId)) this.scheduleFlush();
   }
 
   async relay(accountId: number, chatId: string, edit: Edit, request: EditRequest): Promise<EditOutcome> {

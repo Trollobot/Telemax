@@ -2275,6 +2275,19 @@ export function wireBridge({
       logger.warn('Could not save an outgoing edit link');
     }
   }
+  /**
+   * The link of an own message this run no longer remembers (sent before a restart), from the saved
+   * index — only while its chat still lives in the topic it was written in. For 👎 and /delete.
+   */
+  async function savedLink(telegramMessageId: number): Promise<MessageLink | undefined> {
+    const accountId = getMyAccountId();
+    if (wiping || accountId == null) return undefined;
+    const saved = await outgoingEdits.find(accountId, telegramMessageId);
+    if (!saved) return undefined;
+    const mapping = await chatMapStore.getByMaxChatId(saved.chatId);
+    if (!mapping || mapping.telegramTopicId !== saved.topicId) return undefined;
+    return { maxChatId: mapping.maxChatId, maxMessageId: saved.maxId, telegramMessageId, telegramTopicId: saved.topicId, outgoing: true };
+  }
   const pollLinks = new PollLinkStore();
   // True while /reboot or /kill wipes the group: queued chat jobs return at once, pushes are dropped
   // and deleted topics are not restored, or the wipe would recreate topics as fast as it deletes them.
@@ -2434,6 +2447,7 @@ export function wireBridge({
    */
   async function dropLinkedMessage(link: MessageLink, why: string, alsoIds: number[] = []): Promise<void> {
     forgetLink(link.maxChatId, link.maxMessageId);
+    if (link.outgoing) await outgoingEdits.forget(link.telegramMessageId);
     for (const id of new Set([...alsoIds, ...linkTelegramIds(link)])) {
       await bot.telegram.deleteMessage(targetGroupId, id).catch((err) => logger.error(`Failed to delete Telegram message ${id} (${why})`, err));
     }
@@ -4451,12 +4465,16 @@ export function wireBridge({
       });
       return;
     }
-    const link = messageLinks.getByTelegram(replyTo.message_id);
+    let link = messageLinks.getByTelegram(replyTo.message_id);
+    if (!link) {
+      const saved = await savedLink(replyTo.message_id);
+      if (saved?.telegramTopicId === topicId) link = saved;
+    }
     if (!link) {
       logger.info(`/delete in topic ${topicId}: no MAX link for Telegram message ${replyTo.message_id} — relayed before the last restart, or its send never completed`);
       await bot.telegram.sendMessage(
         targetGroupId,
-        'Не нашёл это сообщение в связке с MAX. Связки живут в памяти: сообщения, пересланные до последнего перезапуска моста, удалить командой нельзя.',
+        'Не нашёл это сообщение в связке с MAX. После перезапуска мост помнит только то, что вы отправили из темы сами: тексты, фото, видео, файлы и голосовые. Остальное удалите прямо в MAX.',
         { message_thread_id: topicId },
       );
       return;
@@ -4919,14 +4937,18 @@ export function wireBridge({
 
   bot.on('message_reaction', async (ctx) => {
     const update = ctx.messageReaction;
-    const link = messageLinks.getByTelegram(update.message_id);
-    if (!link) return;
-    // A bot notice is not the message: no delete, no reaction relayed onto it.
-    if (isNoticeOf(link, update.message_id)) return;
-
     const oldEmojis = new Set(update.old_reaction.filter((r) => r.type === 'emoji').map((r) => r.emoji));
     const newEmojis = update.new_reaction.filter((r) => r.type === 'emoji').map((r) => r.emoji);
     const added = newEmojis.find((e) => !oldEmojis.has(e));
+
+    let link = messageLinks.getByTelegram(update.message_id);
+    if (!link && added && DELETE_REACTION_EMOJIS.has(added) && String(update.chat.id) === targetGroupId) {
+      link = await savedLink(update.message_id);
+      if (!link) logger.info(`👎 on Telegram message ${update.message_id}: no MAX link (sent before the last restart?) — nothing deleted`);
+    }
+    if (!link) return;
+    // A bot notice is not the message: no delete, no reaction relayed onto it.
+    if (isNoticeOf(link, update.message_id)) return;
 
     // 👎 on our OWN message = delete on both sides (forAll — it's ours). On an incoming copy a
     // genuine 👎 still relays as an ordinary reaction below.
