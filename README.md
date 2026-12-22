@@ -391,7 +391,7 @@ systemctl disable --now telemax-updater.timer   # выключить совсе�
 ## Благодарности
 
 - **sadontsev** — множество правок: надёжность, безопасность, вход в MAX под одним устройством, тихая догрузка истории, секреты из файлов и не только ([PR](https://github.com/Trollobot/Telemax/pulls?q=is%3Apr+author%3Asadontsev+is%3Amerged))
-- **DiabloDore1** — идея отметки 👀 до прочтения в личных чатах ([#24](https://github.com/Trollobot/Telemax/issues/24))
+- **DiabloDore1** — идея отметки 👀 до прочтения в личных чатах ([#24](https://github.com/Trollobot/Telemax/issues/24)), правки сообщений после перезапуска моста ([#25](https://github.com/Trollobot/Telemax/pull/25))
 - **Алексей** — идея отмечать чат прочитанным в MAX, когда отвечаете из Telegram
 
 ## Поддержать проект
