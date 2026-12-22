@@ -353,7 +353,7 @@ interface MaxPushPayload {
     attaches?: MaxAttachment[];
     // PUSH_MESSAGE (0x0080) is the single channel for new/edited/deleted messages: a repeat push
     // with the same message.id is an edit (status "EDITED") or a deletion ("REMOVED"); absent
-    // means new. Confirmed 2026-08-13 — NOTIF_MSG_DELETE is apparently not how MAX signals it.
+    // means new. Confirmed 2026-08-13; since at least 2026-12-22 a deletion comes as NOTIF_MSG_DELETE instead.
     status?: string;
     // Set when this message IS a forward: the wrapper's own text/attaches are empty, the real
     // content is in link.message (confirmed live 2026-08-13). Downloads need the ORIGINAL
@@ -2723,7 +2723,7 @@ export function wireBridge({
       // Same per-chat queue as the pushes: a call can open a brand-new chat's topic.
       if (payload?.chatId != null) void chatSync.runInChat(payload.chatId, () => handleIncomingCall(payload));
     } else if (event.opcode === OPCODES.NOTIF_MSG_DELETE) {
-      void handleMaxMessageDelete(event.payload);
+      void handleMaxMessageDelete(event.payload).catch((err) => logger.error('handleMaxMessageDelete crashed', err));
     } else if (event.opcode === OPCODES.PUSH_READ_MARK) {
       void readReceipts.onReadMark(event.payload).catch((err) => logger.warn('Read receipts: read mark', err));
     } else if (event.opcode === OPCODES.NOTIF_MSG_REACTIONS_CHANGED || event.opcode === OPCODES.NOTIF_MSG_YOU_REACTED) {
@@ -2809,22 +2809,42 @@ export function wireBridge({
   }
 
   /**
-   * Fallback + diagnostic for NOTIF_MSG_DELETE — never observed live (deletions arrive as a REMOVED
-   * push, see handleMaxPush), kept in case it fires in some other scenario. Its payload shape is a
-   * guess mirroring MSG_DELETE's request; any other shape is logged (redacted, at info) so a real
-   * one can be wired up from the log.
+   * A message deleted on MAX, as its own notice: `{chat: {id, …}, messageIds: [BigInt], ttl}` — seen
+   * live 2026-12-22 for the other side's deletions, with no REMOVED push beside it (which used to be
+   * the only sign, see handleMaxPush; both are handled). The older guess `{chatId, messageIds}` is
+   * read too. An unknown shape is logged by its keys only: `chat` carries the chat's last message, text and all.
    */
   async function handleMaxMessageDelete(payload: unknown): Promise<void> {
-    const p = payload as { chatId?: unknown; messageIds?: unknown[] } | null;
-    if (p?.chatId == null || !Array.isArray(p.messageIds)) {
-      logger.info('NOTIF_MSG_DELETE payload (unrecognized shape):', jsonStringify(redactSecrets(payload)));
+    const p = payload as { chatId?: unknown; chat?: { id?: unknown } | null; messageIds?: unknown } | null;
+    const chatId = p?.chatId ?? p?.chat?.id;
+    if (chatId == null || !Array.isArray(p?.messageIds)) {
+      logger.info(`NOTIF_MSG_DELETE of an unknown shape, keys: ${Object.keys(p ?? {}).join(', ') || 'none'}`);
       return;
     }
-    for (const messageId of p.messageIds) {
-      broadcasts.copyDelete(String(p.chatId), messageId);
-      const link = messageLinks.getByMax(p.chatId, messageId);
-      if (!link) continue;
-      await dropLinkedMessage(link, `MAX NOTIF_MSG_DELETE of message ${String(messageId)}`);
+    const messageIds: unknown[] = p.messageIds;
+    // The chat's own queue, like a push: a message still being relayed has its link by then.
+    await chatSync.runInChat(chatId, async () => {
+      if (wiping) return;
+      const mapping = await chatMapStore.getByMaxChatId(chatId);
+      if (!mapping || mapping.banned) return;
+      await mirrorMaxDeletion(chatId, messageIds);
+    });
+  }
+
+  /** Removes the Telegram copies of messages deleted on MAX. Runs inside the chat's queue. */
+  async function mirrorMaxDeletion(chatId: unknown, messageIds: readonly unknown[]): Promise<void> {
+    // Caught up first: a message the catch-up relayed moments ago has its link by now, so the
+    // deletion finds it. No link (relayed before a restart, evicted) — nothing to delete.
+    await chatSync.ensureCaughtUp(chatId).catch((err) => onLiveDeliveryFailed(chatId, err, 'Catch-up before a MAX deletion'));
+    for (const messageId of messageIds) {
+      const link = messageLinks.getByMax(chatId, messageId);
+      if (link) {
+        await dropLinkedMessage(link, `MAX deletion of message ${String(messageId)}`);
+        logger.info(`MAX -> TG: deletion of message ${String(messageId)} in chat ${String(chatId)} mirrored (${linkTelegramIds(link).length} Telegram message(s) removed)`);
+      } else {
+        logger.info(`MAX -> TG: message ${String(messageId)} was deleted in chat ${String(chatId)}, but has no Telegram link (relayed before the last restart?)`);
+      }
+      broadcasts.copyDelete(String(chatId), messageId);
     }
   }
 
@@ -3046,19 +3066,11 @@ export function wireBridge({
       }
       return;
     }
-    // A deletion is a repeat push with status "REMOVED" (see MaxPushPayload.status) — the real path,
-    // not NOTIF_MSG_DELETE.
+    // A deletion as a repeat push with status "REMOVED" (see MaxPushPayload.status). Newer MAX sends
+    // NOTIF_MSG_DELETE instead — see handleMaxMessageDelete.
     if (message.status === 'REMOVED') {
       if (message.id == null || !banCheck) return;
-      // Caught up first: a message the catch-up relayed moments ago has its link by now, so the
-      // deletion finds it. No link (relayed before a restart, evicted) — nothing to delete.
-      await chatSync.ensureCaughtUp(chatId).catch((err) => onLiveDeliveryFailed(chatId, err, 'Catch-up before a MAX deletion'));
-      const link = messageLinks.getByMax(chatId, message.id);
-      if (link) {
-        await dropLinkedMessage(link, `MAX deletion of message ${String(message.id)}`);
-        logger.info(`MAX -> TG: deletion of message ${String(message.id)} in chat ${String(chatId)} mirrored (${linkTelegramIds(link).length} Telegram message(s) removed)`);
-      }
-      broadcasts.copyDelete(String(chatId), message.id);
+      await mirrorMaxDeletion(chatId, [message.id]);
       return;
     }
     // Everything below writes into the chat's topic: open it and catch the chat up first

@@ -96,7 +96,8 @@ export const OPCODES = {
   // joining a call needs WebRTC, out of scope for a Telegram Bot API bridge.
   NOTIF_CALL_START: 0x0089,
   // Not in max-protocol-full.md — supplied by the user 2026-08-10. Push sent when a
-  // message is deleted (by anyone, either side) — payload shape unconfirmed until tested live.
+  // message is deleted. Live 2026-12-22, for the other side's deletion:
+  // `{chat: {id, …, lastMessage}, messageIds: [BigInt], ttl: bool}`.
   NOTIF_MSG_DELETE: 0x008e,
   // Not in max-protocol-full.md — supplied by the user 2026-08-07, who described
   // messageId as a decimal string for MSG_REACTION specifically (int for the other

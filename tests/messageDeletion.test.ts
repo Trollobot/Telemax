@@ -7,13 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OutgoingEdits } from '../src/bridge/outgoingEdits.js';
 import { wireBridge } from '../src/bridge/sync.js';
 import type { MaxClient } from '../src/max/client.js';
+import { OPCODES } from '../src/max/opcodes.js';
 import { ChatMapStore } from '../src/store/chatMapStore.js';
 
 const groupId = '-100200';
 const saved = { accountId: 7, chatId: '-41', topicId: 17, telegramId: 42, maxId: 9223372036854775801n };
 
 // Every test starts a fresh bridge over an index saved by an earlier run — i.e. right after a restart.
-describe('Deleting an own message sent before the restart', () => {
+describe('Deleting a message on either side', () => {
   let directory: string;
   let indexPath: string;
   beforeEach(async () => {
@@ -51,7 +52,7 @@ describe('Deleting an own message sent before the restart', () => {
       command: (name: string, handler: Handler) => commands.set(name, handler),
       on: (name: string, handler: Handler) => updates.set(name, handler),
     } as unknown as Telegraf;
-    const max = Object.assign(new EventEmitter(), { isLoggedIn: true, markChatRead: async () => {}, deleteMessages, addReaction, sendMessage: sendToMax }) as unknown as MaxClient;
+    const max = Object.assign(new EventEmitter(), { isLoggedIn: true, markChatRead: async () => {}, deleteMessages, addReaction, sendMessage: sendToMax, getChatHistory: async () => [] }) as unknown as MaxClient;
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(directory);
     try {
       wireBridge({
@@ -71,7 +72,8 @@ describe('Deleting an own message sent before the restart', () => {
     });
     const del = (payload = '', topic = 17) => commands.get('delete')!({ payload, message: { message_thread_id: topic, reply_to_message: { message_id: 42 } } });
     const send = (message: Record<string, unknown>) => updates.get('message')!({ message });
-    return { react, del, send, sendToMax, sendMessage, deleteMessage, deleteMessages, addReaction };
+    const push = (opcode: number, payload: unknown) => max.emit('message', { opcode, payload });
+    return { react, del, send, push, sendToMax, sendMessage, deleteMessage, deleteMessages, addReaction };
   }
 
   it('👎 deletes it on both sides and forgets it on disk', async () => {
@@ -141,5 +143,30 @@ describe('Deleting an own message sent before the restart', () => {
     const after = await setup();
     await after.react('👎', 60);
     expect(after.deleteMessages).toHaveBeenCalledExactlyOnceWith('-41', Array.from({ length: pieces }, (_, i) => BigInt(1001 + i)), false);
+  });
+
+  it.each([
+    ['its own notice', OPCODES.NOTIF_MSG_DELETE, { chat: { id: -41, type: 'DIALOG', lastMessage: { text: 'секрет' } }, messageIds: [1001n], ttl: false }],
+    ['a REMOVED push', OPCODES.PUSH_MESSAGE, { chatId: -41, message: { id: 1001n, status: 'REMOVED' } }],
+  ])('a deletion on MAX, as %s, removes the Telegram message', async (_name, opcode, payload) => {
+    const bridge = await setup();
+    await bridge.send({ message_id: 60, message_thread_id: 17, chat: { id: Number(groupId) }, from: { id: 5 }, text: 'привет' });
+    bridge.push(opcode, payload);
+    await vi.waitFor(() => expect(bridge.deleteMessage).toHaveBeenCalledExactlyOnceWith(groupId, 60));
+    expect(bridge.deleteMessages).not.toHaveBeenCalled();
+  });
+
+  it('a deletion notice for another message or of an unknown shape removes nothing and logs no text', async () => {
+    const lines: string[] = [];
+    for (const method of ['log', 'info', 'warn', 'error'] as const) vi.spyOn(console, method).mockImplementation((...args) => void lines.push(args.join(' ')));
+    const bridge = await setup();
+    await bridge.send({ message_id: 60, message_thread_id: 17, chat: { id: Number(groupId) }, from: { id: 5 }, text: 'привет' });
+    bridge.push(OPCODES.NOTIF_MSG_DELETE, { chat: { id: -41, lastMessage: { text: 'секрет' } }, messageIds: [7n] });
+    bridge.push(OPCODES.NOTIF_MSG_DELETE, { something: { lastMessage: { text: 'секрет' } } });
+    bridge.push(OPCODES.NOTIF_MSG_DELETE, null);
+    await vi.waitFor(() => expect(lines.join('\n')).toContain('has no Telegram link'));
+    expect(bridge.deleteMessage).not.toHaveBeenCalled();
+    expect(lines.join('\n')).toContain('keys: something');
+    expect(lines.join('\n')).not.toContain('секрет');
   });
 });
