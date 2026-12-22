@@ -2264,15 +2264,22 @@ export function wireBridge({
   // A send can outlive a topic wipe (/reboot, /kill): only one that started under the current set of
   // topics is saved, or a late one would put a link back into the index the wipe just cleared.
   let editGeneration = 0;
-  async function rememberEditable(generation: number | undefined, link: MessageLink, accountId: number | null, attachment?: Record<string, unknown>, mediaId?: string): Promise<void> {
+  /** Saves an own message's link to disk: `media` — its caption can be edited later, 'text' — the text can, 'delete-only' — it can only be deleted. */
+  async function rememberOwn(
+    generation: number | undefined,
+    link: MessageLink,
+    accountId: number | null,
+    kind: 'text' | 'delete-only' | { attachment: Record<string, unknown>; mediaId: string },
+  ): Promise<void> {
     if (wiping || generation !== editGeneration || accountId == null || !link.telegramTopicId) return;
     try {
       await outgoingEdits.remember({
         accountId, chatId: String(link.maxChatId), topicId: link.telegramTopicId,
-        telegramId: link.telegramMessageId, maxId: link.maxMessageId, attachment, mediaId,
+        telegramId: link.telegramMessageId, maxId: link.maxMessageId,
+        ...(kind === 'text' ? {} : kind === 'delete-only' ? { deleteOnly: true, extraMaxIds: link.extraMaxMessageIds } : kind),
       });
     } catch {
-      logger.warn('Could not save an outgoing edit link');
+      logger.warn('Could not save an outgoing message link');
     }
   }
   /**
@@ -2286,7 +2293,7 @@ export function wireBridge({
     if (!saved) return undefined;
     const mapping = await chatMapStore.getByMaxChatId(saved.chatId);
     if (!mapping || mapping.telegramTopicId !== saved.topicId) return undefined;
-    return { maxChatId: mapping.maxChatId, maxMessageId: saved.maxId, telegramMessageId, telegramTopicId: saved.topicId, outgoing: true };
+    return { maxChatId: mapping.maxChatId, maxMessageId: saved.maxId, extraMaxMessageIds: saved.extraMaxIds, telegramMessageId, telegramTopicId: saved.topicId, outgoing: true };
   }
   const pollLinks = new PollLinkStore();
   // True while /reboot or /kill wipes the group: queued chat jobs return at once, pushes are dropped
@@ -2419,7 +2426,9 @@ export function wireBridge({
     fileShare,
     onSentToMax: (ticket, sent) => {
       rememberOutgoingSend(ticket.maxChatId, sent.cid, sent.time, ticket.telegramMessageId);
-      messageLinks.add({ maxChatId: ticket.maxChatId, maxMessageId: sent.messageId, telegramMessageId: ticket.telegramMessageId, telegramTopicId: ticket.topicId, outgoing: true });
+      const link: MessageLink = { maxChatId: ticket.maxChatId, maxMessageId: sent.messageId, telegramMessageId: ticket.telegramMessageId, telegramTopicId: ticket.topicId, outgoing: true };
+      messageLinks.add(link);
+      void rememberOwn(editGeneration, link, getMyAccountId(), 'delete-only');
     },
   });
   bigFileRelay = bigFiles.relayFromMax;
@@ -4474,7 +4483,7 @@ export function wireBridge({
       logger.info(`/delete in topic ${topicId}: no MAX link for Telegram message ${replyTo.message_id} — relayed before the last restart, or its send never completed`);
       await bot.telegram.sendMessage(
         targetGroupId,
-        'Не нашёл это сообщение в связке с MAX. После перезапуска мост помнит только то, что вы отправили из темы сами: тексты, фото, видео, файлы и голосовые. Остальное удалите прямо в MAX.',
+        'Не нашёл это сообщение в связке с MAX. После перезапуска мост помнит только то, что вы отправили из темы сами. Остальное удалите прямо в MAX.',
         { message_thread_id: topicId },
       );
       return;
@@ -4686,8 +4695,12 @@ export function wireBridge({
         logger.info(
           `Opened new MAX 1:1 dialog ${String(opened.chatId)} with user ${mapping.pendingUserId} (topic ${topicId})`,
         );
-        await sendMorePieces(opened.chatId, morePieces, link);
-        if (morePieces.length === 0) await rememberEditable(generation, link, maxAccountId);
+        try {
+          await sendMorePieces(opened.chatId, morePieces, link);
+        } finally {
+          // Even when a piece failed halfway: what did go out stays deletable after a restart.
+          await rememberOwn(generation, link, maxAccountId, morePieces.length === 0 ? 'text' : 'delete-only');
+        }
         return;
       }
 
@@ -4701,7 +4714,9 @@ export function wireBridge({
         const locationAttach = { _type: 'LOCATION', latitude: location.latitude, longitude: location.longitude, zoom: 14 };
         const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, null, [locationAttach]);
         rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
-        messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
+        const link: MessageLink = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
+        messageLinks.add(link);
+        await rememberOwn(generation, link, maxAccountId, 'delete-only');
         copyToBroadcasts(messageId, time);
         return;
       }
@@ -4720,7 +4735,9 @@ export function wireBridge({
         };
         const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, null, [contactAttach]);
         rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
-        messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
+        const link: MessageLink = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
+        messageLinks.add(link);
+        await rememberOwn(generation, link, maxAccountId, 'delete-only');
         copyToBroadcasts(messageId, time);
         return;
       }
@@ -4737,7 +4754,9 @@ export function wireBridge({
         rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
         // Linked right away, not after the hint: a catch-up reaching the poll during that extra
         // round trip would find no link and post it again.
-        messageLinks.add({ maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true });
+        const link: MessageLink = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
+        messageLinks.add(link);
+        await rememberOwn(generation, link, maxAccountId, 'delete-only');
         copyToBroadcasts(messageId, time);
         // Votes cast on THIS Telegram poll can't reach MAX: a bot gets poll_answer only for polls
         // it sent itself (and never for anonymous ones) — say so instead of letting counts drift.
@@ -4763,8 +4782,12 @@ export function wireBridge({
         const link: MessageLink = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
         messageLinks.add(link);
         copyToBroadcasts(messageId, time);
-        await sendMorePieces(mapping.maxChatId, morePieces, link);
-        if (morePieces.length === 0) await rememberEditable(generation, link, maxAccountId);
+        try {
+          await sendMorePieces(mapping.maxChatId, morePieces, link);
+        } finally {
+          // Even when a piece failed halfway: what did go out stays deletable after a restart.
+          await rememberOwn(generation, link, maxAccountId, morePieces.length === 0 ? 'text' : 'delete-only');
+        }
         return;
       }
 
@@ -4862,7 +4885,7 @@ export function wireBridge({
       const link = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
       messageLinks.add(link);
       const mediaId = editableMediaId(ctx.message);
-      if (mediaId) await rememberEditable(generation, link, maxAccountId, attach, mediaId);
+      await rememberOwn(generation, link, maxAccountId, mediaId ? { attachment: attach, mediaId } : 'delete-only');
       copyToBroadcasts(messageId, time);
       // MAX refused the file itself and got a .zip of it (upload.ts) — the sender should know why.
       if (wasZipped(attach)) {
@@ -4910,9 +4933,12 @@ export function wireBridge({
           if (getMyAccountId() !== accountId) throw new Error('the MAX account changed');
           await max.editMessage(chatId, id, text, attachments);
         });
-      // Not in the saved index (sent before it existed, a text MAX got in pieces, a big file sent by
-      // link): a plain text edit still goes by this run's links, as before 1.4.10.
-      if (outcome === 'unlinked') outcome = await relayTextEditFromMemory(mapping.maxChatId, edited);
+      // Not editable by the saved index (sent before it existed, a text MAX got in pieces): a plain
+      // text edit still goes by this run's links, as before 1.4.10.
+      if (outcome === 'unlinked' || outcome === 'delete-only') {
+        const fromMemory = await relayTextEditFromMemory(mapping.maxChatId, edited);
+        if (fromMemory !== 'unlinked') outcome = fromMemory;
+      }
       if (outcome === 'edited') logger.info(`TG -> MAX: edit of message ${edited.message_id} relayed`);
       else if (outcome !== 'unlinked') logger.info(`TG -> MAX: edit of message ${edited.message_id} not relayed (${outcome})`);
     } catch (err) {

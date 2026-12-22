@@ -42,6 +42,8 @@ describe('Deleting an own message sent before the restart', () => {
     const deleteMessage = vi.fn(async () => true);
     const deleteMessages = vi.fn(async () => {});
     const addReaction = vi.fn(async () => {});
+    let lastId = 1000;
+    const sendToMax = vi.fn(async () => ({ cid: ++lastId, messageId: BigInt(lastId), time: Date.now() }));
     const bot = {
       telegram: { sendMessage, deleteMessage, getChatMember: async () => ({ status }) },
       use() {},
@@ -49,7 +51,7 @@ describe('Deleting an own message sent before the restart', () => {
       command: (name: string, handler: Handler) => commands.set(name, handler),
       on: (name: string, handler: Handler) => updates.set(name, handler),
     } as unknown as Telegraf;
-    const max = Object.assign(new EventEmitter(), { isLoggedIn: true, markChatRead: async () => {}, deleteMessages, addReaction }) as unknown as MaxClient;
+    const max = Object.assign(new EventEmitter(), { isLoggedIn: true, markChatRead: async () => {}, deleteMessages, addReaction, sendMessage: sendToMax }) as unknown as MaxClient;
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(directory);
     try {
       wireBridge({
@@ -68,7 +70,8 @@ describe('Deleting an own message sent before the restart', () => {
       messageReaction: { chat: { id: chatId }, message_id: messageId, user: { id: 5 }, old_reaction: [], new_reaction: [{ type: 'emoji', emoji }] },
     });
     const del = (payload = '', topic = 17) => commands.get('delete')!({ payload, message: { message_thread_id: topic, reply_to_message: { message_id: 42 } } });
-    return { react, del, sendMessage, deleteMessage, deleteMessages, addReaction };
+    const send = (message: Record<string, unknown>) => updates.get('message')!({ message });
+    return { react, del, send, sendToMax, sendMessage, deleteMessage, deleteMessages, addReaction };
   }
 
   it('👎 deletes it on both sides and forgets it on disk', async () => {
@@ -113,5 +116,30 @@ describe('Deleting an own message sent before the restart', () => {
     await bridge.react('👍');
     expect(bridge.deleteMessages).not.toHaveBeenCalled();
     expect(bridge.addReaction).not.toHaveBeenCalled();
+  });
+
+  it('👎 deletes every piece of a long text', async () => {
+    const index = new OutgoingEdits(groupId, indexPath);
+    await index.remember({ ...saved, telegramId: 50, maxId: 80n, extraMaxIds: [81n, 82n], deleteOnly: true });
+    await index.flush();
+    const bridge = await setup();
+    await bridge.react('👎', 50);
+    expect(bridge.deleteMessages).toHaveBeenCalledExactlyOnceWith('-41', [80n, 81n, 82n], false);
+  });
+
+  it.each([
+    ['a location', { location: { latitude: 1, longitude: 2 } }, 1],
+    ['a contact', { contact: { first_name: 'Test', phone_number: '70000000000' } }, 1],
+    ['a poll', { poll: { question: 'q', options: [{ text: 'a' }, { text: 'b' }], is_anonymous: true, allows_multiple_answers: false } }, 1],
+    ['a long text', { text: 'я'.repeat(4050) }, 2],
+  ])('%s sent before a restart can be deleted after it', async (_name, content, pieces) => {
+    const before = await setup();
+    await before.send({ message_id: 60, message_thread_id: 17, chat: { id: Number(groupId) }, from: { id: 5 }, ...content });
+    expect(before.sendToMax).toHaveBeenCalledTimes(pieces);
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(indexPath, 'utf8')).links).toHaveLength(2), { timeout: 4000 });
+
+    const after = await setup();
+    await after.react('👎', 60);
+    expect(after.deleteMessages).toHaveBeenCalledExactlyOnceWith('-41', Array.from({ length: pieces }, (_, i) => BigInt(1001 + i)), false);
   });
 });

@@ -142,4 +142,13 @@ describe('Telegram edits after a bridge restart', () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     await expect(readFile(file, 'utf8')).rejects.toThrow();
   });
+
+  it('keeps a message without an editable attachment for deletion only', async () => {
+    await saved('-100200', file, { ...original, attachment: { _type: 'STICKER', stickerId: 5 }, mediaId: 's' });
+    const request = vi.fn(async () => {});
+    const restarted = new OutgoingEdits('-100200', file);
+    expect(await restarted.relay(7, '-41', edited, request)).toBe('delete-only');
+    expect(request).not.toHaveBeenCalled();
+    expect(await restarted.find(7, original.telegramId)).toEqual({ chatId: '-41', topicId: 17, maxId: original.maxId, extraMaxIds: [] });
+  });
 });

@@ -14,6 +14,10 @@ type Link = {
   maxId: unknown;
   attachment?: Record<string, unknown>;
   mediaId?: string;
+  /** The further MAX messages of a long text sent in pieces — deleted together with `maxId`. */
+  extraMaxIds?: unknown[];
+  /** Kept only so it can be deleted (a video note, a sticker, a poll, a text in pieces, …): never edited. */
+  deleteOnly?: boolean;
 };
 type EditableMedia = {
   photo?: { file_unique_id: string }[];
@@ -36,7 +40,7 @@ type EditRequest = (chatId: string, messageId: bigint, text: string, attachments
  * What became of an edit: `edited` went to MAX; `unlinked` — the index has no such message (the
  * caller may still know it from this run); anything else names why a linked message was left alone.
  */
-export type EditOutcome = 'edited' | 'unlinked' | 'mismatch' | 'media-replaced' | 'too-long' | 'not-editable';
+export type EditOutcome = 'edited' | 'unlinked' | 'delete-only' | 'mismatch' | 'media-replaced' | 'too-long' | 'not-editable';
 
 export function editableMediaId(message: EditableMedia & { message_id: number }): string | undefined {
   return message.photo?.at(-1)?.file_unique_id
@@ -85,6 +89,10 @@ function normalizeLink(raw: unknown): Link | undefined {
   if (!Number.isSafeInteger(accountId) || !Number.isSafeInteger(topicId) || !Number.isSafeInteger(telegramId)) return undefined;
   if (typeof chatId !== 'string' || integerId(chatId) === undefined || maxId === undefined) return undefined;
   const base = { accountId: accountId as number, chatId, topicId: topicId as number, telegramId: telegramId as number, maxId };
+  if (link.deleteOnly === true) {
+    const extra = Array.isArray(link.extraMaxIds) ? link.extraMaxIds.map(integerId).filter((id) => id !== undefined) : [];
+    return { ...base, deleteOnly: true, ...(extra.length > 0 ? { extraMaxIds: extra } : {}) };
+  }
   if (link.attachment == null) return base;
   const attachment = typeof link.attachment === 'object' ? attachmentHandle(link.attachment as Record<string, unknown>) : undefined;
   if (!attachment || typeof mediaId !== 'string' || !mediaId) return undefined;
@@ -137,7 +145,8 @@ export class OutgoingEdits {
   }
 
   async remember(raw: Link): Promise<void> {
-    const link = normalizeLink(raw);
+    // An attachment without a usable upload handle can't be edited, but it can still be deleted.
+    const link = normalizeLink(raw) ?? normalizeLink({ ...raw, deleteOnly: true });
     if (!link) return;
     await this.loaded;
     this.entries.delete(link.telegramId);
@@ -187,12 +196,17 @@ export class OutgoingEdits {
     }
   }
 
-  /** The MAX message a Telegram message became, if this account sent it — for a 👎 or a /delete after a restart. */
-  async find(accountId: number, telegramId: number): Promise<{ chatId: string; topicId: number; maxId: bigint } | undefined> {
+  /** The MAX message(s) a Telegram message became, if this account sent it — for a 👎 or a /delete after a restart. */
+  async find(accountId: number, telegramId: number): Promise<{ chatId: string; topicId: number; maxId: bigint; extraMaxIds: bigint[] } | undefined> {
     await this.loaded;
     const link = this.entries.get(telegramId);
     if (!link || link.accountId !== accountId) return undefined;
-    return { chatId: link.chatId, topicId: link.topicId, maxId: BigInt(link.maxId as string) };
+    return {
+      chatId: link.chatId,
+      topicId: link.topicId,
+      maxId: BigInt(link.maxId as string),
+      extraMaxIds: (link.extraMaxIds ?? []).map((id) => BigInt(id as string)),
+    };
   }
 
   /** Drops one message — it was deleted. */
@@ -207,6 +221,7 @@ export class OutgoingEdits {
     const link = this.entries.get(edit.message_id);
     if (!link) return 'unlinked';
     if (link.accountId !== accountId || link.chatId !== String(chatId) || link.topicId !== edit.message_thread_id) return 'mismatch';
+    if (link.deleteOnly) return 'delete-only';
     const maxId = BigInt(link.maxId as string);
 
     if (link.attachment) {
