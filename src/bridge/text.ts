@@ -46,9 +46,15 @@ export function truncateCodePoints(s: string, maxCodePoints: number, ellipsis = 
  * fits comes back as a single piece; an empty/blank text as none.
  */
 export function splitTelegramText(text: string, limit = TELEGRAM_TEXT_LIMIT): string[] {
-  const out: string[] = [];
+  return splitTextRanges(text, limit).map(({ start, end }) => text.slice(start, end));
+}
+
+/** Where splitTelegramText's pieces stand in the text — the formatting is cut at the same places. */
+export function splitTextRanges(text: string, limit = TELEGRAM_TEXT_LIMIT): Array<{ start: number; end: number }> {
+  const out: Array<{ start: number; end: number }> = [];
+  let at = 0;
   const push = (piece: string): void => {
-    if (piece.trim()) out.push(piece);
+    if (piece.trim()) out.push({ start: at, end: at + piece.length });
   };
   const minBoundary = Math.floor(limit / 2);
   let rest = text;
@@ -60,12 +66,14 @@ export function splitTelegramText(text: string, limit = TELEGRAM_TEXT_LIMIT): st
     if (cut >= minBoundary) {
       push(rest.slice(0, cut));
       rest = rest.slice(cut + 1);
+      at += cut + 1;
       continue;
     }
     // (A limit under 2 can't hold a surrogate pair — take the pair anyway rather than loop forever.)
     const piece = truncateUtf16(rest, limit) || rest.slice(0, 2);
     push(piece);
     rest = rest.slice(piece.length);
+    at += piece.length;
   }
   push(rest);
   return out;

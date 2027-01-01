@@ -85,17 +85,24 @@ function runFfmpeg(args: string[]): Promise<void> {
 }
 
 /**
- * A static Telegram sticker (WebP) as a PNG with its transparency kept — the only image form MAX's
+ * MAX makes a sticker of a 512×512 picture only — 512×420 or 420×420 is «Sticker size is invalid» (live,
+ * 2027-01-01), while a Telegram sticker has just one side of 512, if that. So: fitted into the square,
+ * centred, the rest transparent.
+ */
+const STICKER_SQUARE = 'format=rgba,scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0';
+
+/**
+ * A static Telegram sticker (WebP) as a 512×512 PNG with its transparency kept — the only form MAX's
  * sticker upload takes. ffmpeg does it; it is there in the «full» image only (the caller falls back to
  * sending a photo when this throws — a «slim» image has no ffmpeg).
  */
-export async function webpToPng(webp: Buffer): Promise<Buffer> {
+export async function webpToStickerPng(webp: Buffer): Promise<Buffer> {
   const tmpDir = await mkdtemp(path.join(tmpdir(), 'stk-'));
   try {
     const input = path.join(tmpDir, 'in.webp');
     const output = path.join(tmpDir, 'out.png');
     await writeFile(input, webp);
-    await runFfmpeg(['-y', '-loglevel', 'error', '-i', input, '-frames:v', '1', '-pix_fmt', 'rgba', output]);
+    await runFfmpeg(['-y', '-loglevel', 'error', '-i', input, '-frames:v', '1', '-vf', STICKER_SQUARE, '-pix_fmt', 'rgba', output]);
     return await readFile(output);
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {});

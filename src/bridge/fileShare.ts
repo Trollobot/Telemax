@@ -23,6 +23,7 @@ import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { createLogger } from '../logger.js';
 import { parseEnvBool } from '../env.js';
+import type { MaxElement } from '../max/client.js';
 
 const logger = createLogger('files');
 
@@ -41,7 +42,7 @@ export interface StoredFile {
   createdAt: number;
   expiresAt: number;
   /** tg2max: where it was going — lets the panel send it to MAX again (a failed send keeps the file). */
-  target?: { maxChatId: string; topicId: number; telegramMessageId: number; caption?: string };
+  target?: { maxChatId: string; topicId: number; telegramMessageId: number; caption?: string; captionElements?: MaxElement[] };
 }
 
 export interface UploadTicket {
@@ -55,6 +56,8 @@ export interface UploadTicket {
   /** The bot's «загрузите по ссылке» message, edited as the upload progresses. */
   promptMessageId?: number;
   caption?: string;
+  /** The caption's formatting, as MAX takes it (markup.ts). */
+  captionElements?: MaxElement[];
   name: string;
   expectedSize: number;
   createdAt: number;
@@ -335,6 +338,7 @@ export class FileShare {
         topicId: ticket.topicId,
         telegramMessageId: ticket.telegramMessageId,
         caption: ticket.caption,
+        captionElements: ticket.captionElements,
       });
     });
     await this.dropTicket(ticket.token);

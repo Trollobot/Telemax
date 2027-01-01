@@ -83,6 +83,14 @@ export function parsePublicSearch(payload: unknown): { contacts: MaxContactInfo[
   return { contacts, channels };
 }
 
+/** A formatted range of a message text, in UTF-16 units — see bridge/markup.ts. `from` is absent when it is 0. */
+export interface MaxElement {
+  type: string;
+  from?: number;
+  length?: number;
+  attributes?: { url?: string } & Record<string, unknown>;
+}
+
 /** A single CHAT_HISTORY message — same shape as a PUSH_MESSAGE payload's `message` field. */
 export interface MaxHistoryMessage {
   id?: unknown;
@@ -91,11 +99,12 @@ export interface MaxHistoryMessage {
   sender?: unknown;
   cid?: number;
   text?: string;
+  elements?: MaxElement[];
   attaches?: unknown[];
   status?: string;
   reactions?: unknown;
   // A forward — same shape as PUSH_MESSAGE's link field (see bridge/sync.ts MaxPushPayload).
-  link?: { type?: string; message?: { id?: unknown; text?: string; sender?: unknown; attaches?: unknown[] }; chatId?: unknown };
+  link?: { type?: string; message?: { id?: unknown; text?: string; elements?: MaxElement[]; sender?: unknown; attaches?: unknown[] }; chatId?: unknown };
 }
 
 // The port, the INIT user agent and the ping interval are fixed (constants below), and the
@@ -122,10 +131,10 @@ const DEFAULT_PING_INTERVAL_MS = 50_000;
 // considers outdated («Приложение устарело, пожалуйста, обновитесь» on the SMS request — every new
 // /login broke on 2026-10-12, the day after desktop 26.35.x shipped). The current pair is the newest
 // package in MAX's own apt repo: https://download.max.ru/linux/deb/dists/stable/main/binary-amd64/Packages
-// («Version: 26.45.1», «Filename: …/MAX-26.45.1.86694.deb» → build 86694). MAX_APP_VERSION and
+// («Version: 26.46.1», «Filename: …/MAX-26.46.1.88674.deb» → build 88674). MAX_APP_VERSION and
 // MAX_BUILD_NUMBER in .env override it, so a user can fix the next such bump without waiting for a release.
-const DEFAULT_APP_VERSION = '26.45.1';
-const DEFAULT_BUILD_NUMBER = 86694;
+const DEFAULT_APP_VERSION = '26.46.1';
+const DEFAULT_BUILD_NUMBER = 88674;
 function userAgent(env: NodeJS.ProcessEnv = process.env) {
   const version = (env.MAX_APP_VERSION ?? '').trim();
   const build = Number((env.MAX_BUILD_NUMBER ?? '').trim());
@@ -930,13 +939,14 @@ export class MaxClient extends EventEmitter {
    * messages echoed as pushes) and the MAX-assigned `messageId` (for later edit/react/delete).
    * `cid` must be packed as int64 (BigInt) — a float64 there is rejected with "proto.payload /
    * Expected number" (confirmed live). `text: null` for attach-only sends (e.g. polls) — MAX
-   * expects null there, not an empty string.
+   * expects null there, not an empty string. `elements` — the text's formatting (bridge/markup.ts).
    */
   async sendMessage(
     chatId: unknown,
     text: string | null,
     attaches: unknown[] = [],
     replyTo?: { messageId: unknown; chatId: unknown },
+    elements: MaxElement[] = [],
   ): Promise<{ cid: number; messageId: unknown; attaches: unknown[]; time: unknown }> {
     const cid = this.nextCid();
     // The OUTGOING reply link is {type, messageId, chatId}; the INCOMING one carries `message`
@@ -944,7 +954,7 @@ export class MaxClient extends EventEmitter {
     const link = replyTo ? { type: 'REPLY', messageId: replyTo.messageId, chatId: toChatId(replyTo.chatId) } : null;
     const body = {
       chatId: toChatId(chatId),
-      message: { text, cid: BigInt(cid), elements: [], attaches, link },
+      message: { text, cid: BigInt(cid), elements, attaches, link },
       notify: true,
     };
     const knownBefore = this.chatTimes.get(String(chatId)) ?? Date.now() - SEND_CHECK_CLOCK_SLACK_MS;
@@ -1021,12 +1031,13 @@ export class MaxClient extends EventEmitter {
     text: string,
     attaches: unknown[] = [],
     replyTo?: { messageId: unknown; chatId: unknown },
+    elements: MaxElement[] = [],
   ): Promise<{ cid: number; messageId: unknown; chatId: unknown; attaches: unknown[]; time: unknown }> {
     const cid = this.nextCid();
     const link = replyTo ? { type: 'REPLY', messageId: replyTo.messageId, chatId: toChatId(replyTo.chatId) } : null;
     const { dir, payload } = await this.request(OPCODES.MSG_SEND, {
       userId: toUserId(userId),
-      message: { text, cid: BigInt(cid), elements: [], attaches, link },
+      message: { text, cid: BigInt(cid), elements, attaches, link },
       notify: true,
     });
     if (dir === DIR.ERR) throw new Error(describeAuthError(payload, 'Open-dialog send failed'));
@@ -1042,8 +1053,8 @@ export class MaxClient extends EventEmitter {
   }
 
   /** `messageId` must be the genuine MAX integer id (BigInt) — see opcodes.ts for the type pitfall across these three calls. */
-  async editMessage(chatId: unknown, messageId: unknown, text: string, attachments: Record<string, unknown>[] = []): Promise<void> {
-    const { dir, payload } = await this.request(OPCODES.MSG_EDIT, { chatId: toChatId(chatId), messageId, text, elements: [], attachments });
+  async editMessage(chatId: unknown, messageId: unknown, text: string, attachments: Record<string, unknown>[] = [], elements: MaxElement[] = []): Promise<void> {
+    const { dir, payload } = await this.request(OPCODES.MSG_EDIT, { chatId: toChatId(chatId), messageId, text, elements, attachments });
     if (dir === DIR.ERR) throw new Error(describeAuthError(payload, 'MSG_EDIT failed'));
   }
 

@@ -3,8 +3,8 @@ import { parseEnvBool } from '../env.js';
 import { rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { Markup, type Context, type Telegraf } from 'telegraf';
-import type { ChatAction, Message, TelegramEmoji } from 'telegraf/types';
-import { CONTACT_FLAG_ADDED, isAddedContact, type MaxClient, type MaxContactInfo, type MaxLinkChat, type MaxMessageEvent, type MaxHistoryMessage } from '../max/client.js';
+import type { ChatAction, Message, MessageEntity, TelegramEmoji } from 'telegraf/types';
+import { CONTACT_FLAG_ADDED, isAddedContact, type MaxClient, type MaxContactInfo, type MaxElement, type MaxLinkChat, type MaxMessageEvent, type MaxHistoryMessage } from '../max/client.js';
 import { OPCODES, formatOpcode } from '../max/opcodes.js';
 import { resolveContactDisplayName, resolveChatName, isFallbackTitle, looksLikeDialog, type ContactProfile } from '../max/names.js';
 import { cursorToMs, type ChatMapStore } from '../store/chatMapStore.js';
@@ -34,7 +34,8 @@ import {
   type MaxAttachment,
   type DownloadContext,
 } from './attachments.js';
-import { splitTelegramText, truncateCodePoints, truncateUtf16, MAX_TEXT_LIMIT, TELEGRAM_CAPTION_LIMIT, TELEGRAM_TEXT_LIMIT } from './text.js';
+import { cutEntities, elementsForMax, entitiesFromMax, shiftEntities, textExtra, withFormatting } from './markup.js';
+import { splitTextRanges, truncateCodePoints, truncateUtf16, MAX_TEXT_LIMIT, TELEGRAM_CAPTION_LIMIT, TELEGRAM_TEXT_LIMIT } from './text.js';
 import { editableMediaId, OutgoingEdits, type EditOutcome } from './outgoingEdits.js';
 import { nativeStickersEnabled, uploadTelegramAttachmentToMax, wasZipped } from './upload.js';
 import { FileShare, fileShareOptionsFromEnv, TELEGRAM_BOT_DOWNLOAD_LIMIT } from './fileShare.js';
@@ -250,9 +251,10 @@ function joinMarkups(a: InlineMarkup | undefined, b: InlineMarkup | undefined): 
 
 /**
  * Sends a text that may exceed Telegram's 4096-unit limit as consecutive messages
- * (splitTelegramText), each through withFloodRetry; the reply goes on the first piece, the inline
- * keyboard on the last. Returns every sent message_id in order; `sent`, when given, gets each id
- * as soon as it is sent, so a caller knows what went out when a later piece throws.
+ * (splitTextRanges), each through withFloodRetry, its formatting cut at the same places; the reply
+ * goes on the first piece, the inline keyboard on the last. Returns every sent message_id in order;
+ * `sent`, when given, gets each id as soon as it is sent, so a caller knows what went out when a
+ * later piece throws.
  */
 export async function sendTextPieces(
   bot: Telegraf,
@@ -260,6 +262,7 @@ export async function sendTextPieces(
   topicId: number,
   text: string,
   extra: {
+    entities?: readonly MessageEntity[];
     replyParameters?: { message_id: number; allow_sending_without_reply: boolean };
     replyMarkup?: InlineMarkup;
     paceMs?: number;
@@ -268,17 +271,20 @@ export async function sendTextPieces(
     maxMessageId?: unknown;
   } = {},
 ): Promise<number[]> {
-  const pieces = splitTelegramText(text);
+  const pieces = splitTextRanges(text);
   const ids: number[] = [];
-  for (let i = 0; i < pieces.length; i++) {
-    const piece = pieces[i] as string;
+  for (const [i, { start, end }] of pieces.entries()) {
+    const piece = text.slice(start, end);
     const send = (markup?: InlineMarkup) =>
-      withFloodRetry(() =>
-        bot.telegram.sendMessage(groupId, piece, {
-          message_thread_id: topicId,
-          ...(i === 0 && extra.replyParameters ? { reply_parameters: extra.replyParameters } : {}),
-          ...(markup ? { reply_markup: markup } : {}),
-        }),
+      withFormatting(cutEntities(extra.entities, start, end), (entities) =>
+        withFloodRetry(() =>
+          bot.telegram.sendMessage(groupId, piece, {
+            message_thread_id: topicId,
+            ...textExtra(piece, entities),
+            ...(i === 0 && extra.replyParameters ? { reply_parameters: extra.replyParameters } : {}),
+            ...(markup ? { reply_markup: markup } : {}),
+          }),
+        ),
       );
     const markup = i === pieces.length - 1 ? extra.replyMarkup : undefined;
     // A button Telegram refuses must not cost the message: it goes out again without the keyboard.
@@ -349,6 +355,7 @@ interface MaxPushPayload {
     // MAX server ms timestamp (may be a BigInt), same field as in CHAT_HISTORY — feeds the cursor.
     time?: unknown;
     text?: string;
+    elements?: MaxElement[];
     sender?: unknown;
     attaches?: MaxAttachment[];
     // PUSH_MESSAGE (0x0080) is the single channel for new/edited/deleted messages: a repeat push
@@ -358,7 +365,7 @@ interface MaxPushPayload {
     // Set when this message IS a forward: the wrapper's own text/attaches are empty, the real
     // content is in link.message (confirmed live 2026-08-13). Downloads need the ORIGINAL
     // message/chat ids — see forwardDownloadIds.
-    link?:{ type?: string; message?: { id?: unknown; text?: string; sender?: unknown; attaches?: MaxAttachment[] }; chatId?: unknown };
+    link?:{ type?: string; message?: { id?: unknown; text?: string; elements?: MaxElement[]; sender?: unknown; attaches?: MaxAttachment[] }; chatId?: unknown };
   };
 }
 
@@ -411,11 +418,15 @@ export function linkMaxIds(link: Pick<MessageLink, 'maxMessageId' | 'extraMaxMes
 }
 
 /**
- * A Telegram text as the pieces MAX accepts: Telegram allows 4096 units, MAX only MAX_TEXT_LIMIT.
- * A text that fits stays exactly as it is (one piece).
+ * A Telegram text as the pieces MAX accepts, each with its formatting: Telegram allows 4096 units,
+ * MAX only MAX_TEXT_LIMIT. A text that fits stays exactly as it is (one piece).
  */
-function piecesForMax(text: string): string[] {
-  return text.length > MAX_TEXT_LIMIT ? splitTelegramText(text, MAX_TEXT_LIMIT) : [text];
+function piecesForMax(text: string, entities: readonly MessageEntity[] | undefined): Array<{ text: string; elements: MaxElement[] }> {
+  const ranges = text.length > MAX_TEXT_LIMIT ? splitTextRanges(text, MAX_TEXT_LIMIT) : [{ start: 0, end: text.length }];
+  return ranges.map(({ start, end }) => {
+    const piece = text.slice(start, end);
+    return { text: piece, elements: elementsForMax(piece, cutEntities(entities, start, end)) };
+  });
 }
 
 /** Every Telegram message a link covers: anchor, content extras, notices. Pure + exported for unit testing. */
@@ -1143,7 +1154,7 @@ export function historyLimitFromEnv(env: NodeJS.ProcessEnv = process.env): numbe
 }
 
 /** A received forward's `link` — the same shape on PUSH_MESSAGE and in CHAT_HISTORY. */
-type ForwardLink = { type?: string; message?: { id?: unknown; text?: string; sender?: unknown; attaches?: unknown[] }; chatId?: unknown };
+type ForwardLink = { type?: string; message?: { id?: unknown; text?: string; elements?: unknown; sender?: unknown; attaches?: unknown[] }; chatId?: unknown };
 
 /** Where a forward's attachments are downloaded from: the source ids first, the wrapper's as the fallback. */
 export interface ForwardDownloadIds {
@@ -1171,8 +1182,8 @@ export function forwardDownloadIds(link: ForwardLink, wrapperChatId: unknown, wr
 
 /**
  * Unwraps a forward we RECEIVE (see MaxPushPayload.link): its text with a "↩️ Переслано из «…»
- * (от …):" prefix, its attachments and their download ids (forwardDownloadIds); null when `link`
- * isn't a forward. Shared by the live path and the backfill. (Sending a forward FROM us doesn't
+ * (от …):" prefix and its formatting, its attachments and their download ids (forwardDownloadIds);
+ * null when `link` isn't a forward. Shared by the live path and the backfill. (Sending a forward FROM us doesn't
  * work: MAX's answer to our own FORWARD request is empty and no message is created — unresolved.)
  */
 export async function resolveForwardContent(
@@ -1183,7 +1194,7 @@ export async function resolveForwardContent(
   wrapperMessageId: unknown,
   profiles?: Map<number, ContactProfile>,
   myAccountId: number | null = null,
-): Promise<{ text: string; attaches: MaxAttachment[]; download: ForwardDownloadIds } | null> {
+): Promise<{ text: string; entities: MessageEntity[]; attaches: MaxAttachment[]; download: ForwardDownloadIds } | null> {
   if (link?.type !== 'FORWARD') return null;
   const original = link.message;
   const attaches = Array.isArray(original?.attaches) ? (original.attaches as MaxAttachment[]) : [];
@@ -1200,6 +1211,7 @@ export async function resolveForwardContent(
   const prefix = sourceLabel ? `↩️ Переслано из «${sourceLabel}» (от ${senderName}):` : `↩️ Переслано (от ${senderName}):`;
   return {
     text: original?.text ? `${prefix}\n${original.text}` : prefix,
+    entities: shiftEntities(entitiesFromMax(original?.text, original?.elements), prefix.length + 1),
     attaches,
     download: forwardDownloadIds(link, wrapperChatId, wrapperMessageId),
   };
@@ -1595,6 +1607,8 @@ export class ChatCatchUp {
       try {
         const forwarded = await resolveForwardContent(max, chats, msg.link, chatId, msg.id, profiles, myAccountId);
         let text = forwarded ? forwarded.text : msg.text;
+        // Stays in step with the text: what follows only adds to its end, or puts the author in front.
+        let entities = forwarded ? forwarded.entities : entitiesFromMax(msg.text, msg.elements);
         const rawAttaches = forwarded ? forwarded.attaches : Array.isArray(msg.attaches) ? (msg.attaches as MaxAttachment[]) : [];
         const taken = takeKeyboard(rawAttaches, (await keyboardFromBot(rawAttaches, forwarded ? undefined : (msg as { sender?: unknown }).sender, max, profiles)) ? chatId : undefined);
         let attaches = taken.attaches;
@@ -1622,7 +1636,10 @@ export class ChatCatchUp {
           memberMarkup = memberEvent.markup;
         } else {
           const authorPrefix = await resolveAuthorPrefix(chat, (msg as { sender?: unknown }).sender, myAccountId, max, profiles);
-          if (authorPrefix) text = text ? `${authorPrefix}${text}` : authorPrefix;
+          if (authorPrefix) {
+            text = text ? `${authorPrefix}${text}` : authorPrefix;
+            entities = shiftEntities(entities, authorPrefix.length);
+          }
         }
         // Delivered late: its MAX time at the end (lateTimeStamp). A bare photo of a 1:1 gets none — a
         // text message of its own for just the time would be noise.
@@ -1636,7 +1653,7 @@ export class ChatCatchUp {
         let textIds: number[] = [];
         let attachIds: number[] = [];
         if (text) {
-          textIds = await quietlyIf(quiet, () => sendTextPieces(bot, groupId, topicId, text, { replyMarkup: joinMarkups(memberMarkup, keyboard), paceMs, sent, maxMessageId: msg.id }));
+          textIds = await quietlyIf(quiet, () => sendTextPieces(bot, groupId, topicId, text, { entities, replyMarkup: joinMarkups(memberMarkup, keyboard), paceMs, sent, maxMessageId: msg.id }));
         }
         if (attaches.length > 0) {
           phase = 'attachments';
@@ -1657,7 +1674,7 @@ export class ChatCatchUp {
         const linkIds = buildLinkIds(textIds, attachIds);
         if (linkIds && msg.id != null) {
           messageLinks.add({ maxChatId: chatId, maxMessageId: msg.id, ...linkIds });
-          this.deps.onRelayed?.({ maxChatId: String(chatId), maxMessageId: msg.id, time: Number(msg.time), text, mediaIds });
+          this.deps.onRelayed?.({ maxChatId: String(chatId), maxMessageId: msg.id, time: Number(msg.time), text, entities, mediaIds });
         }
         this.strikes.clear(abortKey);
         this.strikes.clear(textKey);
@@ -2997,7 +3014,7 @@ export function wireBridge({
    * its caption when it fits, otherwise the edit goes out as a reply to the anchor (a notice). The
    * same text again needs nothing; an outgoing link's copy is the owner's own message — not editable.
    */
-  async function relayEditFallback(chatId: unknown, maxMessageId: unknown, link: MessageLink, marked: string, err: unknown): Promise<void> {
+  async function relayEditFallback(chatId: unknown, maxMessageId: unknown, link: MessageLink, marked: string, entities: MessageEntity[], err: unknown): Promise<void> {
     const errText = telegramErrorText(err);
     if (/message is not modified/i.test(errText)) return;
     // The owner deleted the copy in Telegram: bringing the content back as a reply would undo that.
@@ -3011,7 +3028,7 @@ export function wireBridge({
     }
     if (/no text in the message to edit/i.test(errText) && marked.length <= TELEGRAM_CAPTION_LIMIT) {
       try {
-        await bot.telegram.editMessageCaption(targetGroupId, link.telegramMessageId, undefined, marked);
+        await withFormatting(entities, (e) => bot.telegram.editMessageCaption(targetGroupId, link.telegramMessageId, undefined, marked, e ? { caption_entities: [...e] } : {}));
         return;
       } catch (captionErr) {
         logger.error('Failed to put a MAX edit into the caption of its media message — sending it as a reply', captionErr);
@@ -3022,11 +3039,14 @@ export function wireBridge({
     const mapping = await chatMapStore.getByMaxChatId(chatId);
     if (!mapping) return;
     try {
-      const sent = await withFloodRetry(() =>
-        bot.telegram.sendMessage(targetGroupId, marked, {
-          message_thread_id: mapping.telegramTopicId,
-          reply_parameters: { message_id: link.telegramMessageId, allow_sending_without_reply: true },
-        }),
+      const sent = await withFormatting(entities, (e) =>
+        withFloodRetry(() =>
+          bot.telegram.sendMessage(targetGroupId, marked, {
+            message_thread_id: mapping.telegramTopicId,
+            ...textExtra(marked, e),
+            reply_parameters: { message_id: link.telegramMessageId, allow_sending_without_reply: true },
+          }),
+        ),
       );
       messageLinks.addNotice(chatId, maxMessageId, sent.message_id);
     } catch (replyErr) {
@@ -3049,6 +3069,8 @@ export function wireBridge({
     if (banCheck?.banned) return;
 
     let text = message.text;
+    // The text's formatting, in step with it: whatever line goes in front below moves it along.
+    let entities = entitiesFromMax(message.text, message.elements);
     let attaches = Array.isArray(message.attaches) ? message.attaches : [];
     // Chat deletion: a PUSH_MESSAGE carrying a CONTROL attach with event:"system" and message
     // "Чат закрыт" (confirmed live 2026-08-17 — NOT a CHAT_UPDATE status:CLOSED). Mirror it: delete
@@ -3090,6 +3112,7 @@ export function wireBridge({
     const forwarded = await resolveForwardContent(max, getChats(), message.link, chatId, message.id, getContactProfiles(), getMyAccountId());
     if (forwarded) {
       text = forwarded.text;
+      entities = forwarded.entities;
       attaches = forwarded.attaches;
     }
     // The keyboard leaves the attaches here: it is no message of its own (see sendKeyboardAlone).
@@ -3119,6 +3142,7 @@ export function wireBridge({
         const snippet = quotedText ? `«${truncateCodePoints(quotedText, 80, '…')}»` : 'сообщение';
         const prefix = `↩️ В ответ на ${snippet}:`;
         text = text ? `${prefix}\n${text}` : prefix;
+        entities = shiftEntities(entities, prefix.length + 1);
       }
     }
 
@@ -3141,16 +3165,20 @@ export function wireBridge({
         // mirrors the client's default, overridable via TZ — the container runs on UTC.
         const editedAt = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: process.env.TZ || 'Europe/Moscow' }).format(new Date());
         let marked = editAuthorPrefix ? `✏️ (${editedAt}) ${editAuthorPrefix}${text}` : `✏️ изменено в ${editedAt}:\n${text}`;
+        let markedEntities = shiftEntities(entities, marked.length - text.length);
         // Known limitation: an edit only rewrites the ANCHOR. A text relayed as several pieces
         // keeps its later pieces, and an edit over the 4096 limit is cut («…») — the link doesn't
         // record which extra ids are text pieces, so re-splitting isn't possible.
         if (marked.length > TELEGRAM_TEXT_LIMIT) {
           logger.info(`MAX edit of message ${String(message.id)} is ${marked.length} chars — only its first ${TELEGRAM_TEXT_LIMIT} fit into the edited Telegram message`);
           marked = `${truncateUtf16(marked, TELEGRAM_TEXT_LIMIT - 1)}…`;
+          markedEntities = cutEntities(markedEntities, 0, marked.length - 1);
         }
         // The edit carries the message's current keyboard; an empty one removes buttons MAX dropped.
         const edit = (markup?: InlineMarkup) =>
-          bot.telegram.editMessageText(targetGroupId, existingLink.telegramMessageId, undefined, marked, markup ? { reply_markup: markup } : {});
+          withFormatting(markedEntities, (e) =>
+            bot.telegram.editMessageText(targetGroupId, existingLink.telegramMessageId, undefined, marked, { ...textExtra(marked, e), ...(markup ? { reply_markup: markup } : {}) }),
+          );
         try {
           await edit(keyboard ?? { inline_keyboard: [] }).catch((err) => {
             if (!isMarkupRefusal(err)) throw err;
@@ -3159,9 +3187,9 @@ export function wireBridge({
           });
           logger.info(`MAX -> TG: edit of message ${String(message.id)} in chat ${String(chatId)} applied${keyboard ? ' (with keyboard)' : ''}`);
         } catch (err) {
-          await relayEditFallback(chatId, message.id, existingLink, marked, err);
+          await relayEditFallback(chatId, message.id, existingLink, marked, markedEntities, err);
         }
-        broadcasts.copyEdit(String(chatId), message.id, marked);
+        broadcasts.copyEdit(String(chatId), message.id, marked, markedEntities);
       }
       const updatedPoll = attaches.find((a) => (a as MaxAttachment)._type === 'POLL') as MaxAttachment | undefined;
       if (updatedPoll) {
@@ -3216,9 +3244,16 @@ export function wireBridge({
       // For an attachment-only group message the prefix becomes the text, so the file shows who sent it.
       const senderChat = getChats().find((c) => c && typeof c === 'object' && String((c as { id?: unknown }).id) === String(chatId));
       const authorPrefix = await resolveAuthorPrefix(senderChat, message.sender, getMyAccountId(), max, getContactProfiles());
-      if (authorPrefix) text = text ? `${authorPrefix}${text}` : authorPrefix;
+      if (authorPrefix) {
+        text = text ? `${authorPrefix}${text}` : authorPrefix;
+        entities = shiftEntities(entities, authorPrefix.length);
+      }
     }
-    if (orphanEdit) text = `✏️ Изменено (исходное сообщение не найдено):\n${text ?? ''}`;
+    if (orphanEdit) {
+      const note = '✏️ Изменено (исходное сообщение не найдено):\n';
+      text = `${note}${text ?? ''}`;
+      entities = shiftEntities(entities, note.length);
+    }
 
     const pollAttach = attaches.find((a) => (a as MaxAttachment)._type === 'POLL') as MaxAttachment | undefined;
     if (pollAttach) {
@@ -3234,7 +3269,7 @@ export function wireBridge({
           let linkIds: ReturnType<typeof buildLinkIds>;
           const noticeIds: number[] = [];
           try {
-            const headerIds = text ? await sendTextPieces(bot, targetGroupId, topicId, text, { replyParameters, sent }) : [];
+            const headerIds = text ? await sendTextPieces(bot, targetGroupId, topicId, text, { entities, replyParameters, sent }) : [];
             const pollReply = headerIds.length === 0 && replyParameters ? { reply_parameters: replyParameters } : {};
             let sentPoll: { message_id: number; poll: { id: string } } | undefined;
             try {
@@ -3296,7 +3331,7 @@ export function wireBridge({
             messageLinks.add({ maxChatId: chatId, maxMessageId: message.id, ...linkIds, ...(noticeIds.length > 0 ? { noticeTelegramMessageIds: noticeIds } : {}) });
             // Readers get the poll as text: votes in a copied poll would never reach MAX.
             const pollText = renderPollAsText(pollAttach.title, options, settings);
-            broadcasts.copyIncoming({ maxChatId: String(chatId), maxMessageId: message.id, time: Number(message.time), text: text ? `${text}\n${pollText}` : pollText, mediaIds: [], quote: broadcastQuote });
+            broadcasts.copyIncoming({ maxChatId: String(chatId), maxMessageId: message.id, time: Number(message.time), text: text ? `${text}\n${pollText}` : pollText, entities, mediaIds: [], quote: broadcastQuote });
           }
           await chatSync.advanceCursor(chatId, message.time, 'incoming poll');
           // A fresh Telegram poll starts at zero (no way to pre-seed a vote): a tally already
@@ -3321,7 +3356,7 @@ export function wireBridge({
         const sent: number[] = [];
         try {
           const textIds = text
-            ? await sendTextPieces(bot, targetGroupId, topicId, text, { replyParameters, replyMarkup: joinMarkups(memberMarkup, keyboard), sent, maxMessageId: message.id })
+            ? await sendTextPieces(bot, targetGroupId, topicId, text, { entities, replyParameters, replyMarkup: joinMarkups(memberMarkup, keyboard), sent, maxMessageId: message.id })
             : [];
           let attachIds: number[] = [];
           if (attaches.length > 0) {
@@ -3342,7 +3377,7 @@ export function wireBridge({
           if (linkIds) {
             messageLinks.add({ maxChatId: chatId, maxMessageId: message.id, ...linkIds });
             // An orphan edit is no new message — the broadcast has nothing to put it under.
-            if (!orphanEdit) broadcasts.copyIncoming({ maxChatId: String(chatId), maxMessageId: message.id, time: Number(message.time), text, mediaIds, quote: broadcastQuote });
+            if (!orphanEdit) broadcasts.copyIncoming({ maxChatId: String(chatId), maxMessageId: message.id, time: Number(message.time), text, entities, mediaIds, quote: broadcastQuote });
             lastInAt = Date.now();
             logger.info(`MAX -> TG: message ${String(message.id)} of chat ${String(chatId)} -> topic ${topicId} (${linkTelegramIds(linkIds).length} Telegram message(s))`);
             // Mirror image of rememberOutgoingSend: without it a reconnect's catch-up relays this
@@ -4533,12 +4568,12 @@ export function wireBridge({
    * the first piece's link as soon as it is sent — a failure halfway leaves what went out
    * deletable. No reply link on them. Known limit: an edit in Telegram can't be applied to such a message.
    */
-  async function sendMorePieces(chatId: unknown, pieces: readonly string[], link: MessageLink): Promise<void> {
+  async function sendMorePieces(chatId: unknown, pieces: ReturnType<typeof piecesForMax>, link: MessageLink): Promise<void> {
     const total = pieces.length + 1;
     for (const [i, piece] of pieces.entries()) {
       let sent;
       try {
-        sent = await max.sendMessage(chatId, piece);
+        sent = await max.sendMessage(chatId, piece.text, [], undefined, piece.elements);
       } catch (err) {
         throw new Error(`${(err as Error).message} (в MAX ушло частей: ${i + 1} из ${total})`, { cause: err });
       }
@@ -4613,8 +4648,12 @@ export function wireBridge({
     const forwardPrefix = describeForwardOrigin((ctx.message as { forward_origin?: TelegramForwardOrigin }).forward_origin);
     const rawText = (ctx.message as { text?: string; caption?: string }).text;
     const rawCaption = (ctx.message as { caption?: string }).caption ?? '';
+    const own = ctx.message as { entities?: MessageEntity[]; caption_entities?: MessageEntity[] };
     const text = forwardPrefix ? (rawText ? `${forwardPrefix}\n${rawText}` : undefined) : rawText;
     const caption = forwardPrefix ? (rawCaption ? `${forwardPrefix}\n${rawCaption}` : forwardPrefix) : rawCaption;
+    const ownStart = forwardPrefix ? forwardPrefix.length + 1 : 0;
+    const textEntities = shiftEntities(own.entities, ownStart);
+    const captionElements = elementsForMax(caption, shiftEntities(own.caption_entities, ownStart));
     // A reply to a mirrored message becomes an outgoing reply link for MSG_SEND. In forum topics
     // reply_to_message can point at the topic-root message with no real reply (id === topicId).
     // Links are in-memory: a reply to something from before the last restart relays without it.
@@ -4668,12 +4707,12 @@ export function wireBridge({
           );
           return;
         }
-        const [firstPiece = text, ...morePieces] = piecesForMax(text);
+        const [firstPiece = { text, elements: [] }, ...morePieces] = piecesForMax(text, textEntities);
         // Opening the dialog can be rejected by MAX (privacy, an invalid user id): surface the
         // reason IN the topic and keep the pending sentinel intact so the next message retries.
         let opened;
         try {
-          opened = await max.sendToNewDialog(mapping.pendingUserId, firstPiece, [], replyLink);
+          opened = await max.sendToNewDialog(mapping.pendingUserId, firstPiece.text, [], replyLink, firstPiece.elements);
         } catch (err) {
           logger.error(`Failed to open new MAX 1:1 dialog with user ${mapping.pendingUserId}`, err);
           await bot.telegram
@@ -4788,8 +4827,8 @@ export function wireBridge({
       }
 
       if (text) {
-        const [firstPiece = text, ...morePieces] = piecesForMax(text);
-        const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, firstPiece, [], replyLink);
+        const [firstPiece = { text, elements: [] }, ...morePieces] = piecesForMax(text, textEntities);
+        const { cid, messageId, time } = await max.sendMessage(mapping.maxChatId, firstPiece.text, [], replyLink, firstPiece.elements);
         rememberOutgoingSend(mapping.maxChatId, cid, time, ctx.message.message_id);
         const link: MessageLink = { maxChatId: mapping.maxChatId, maxMessageId: messageId, telegramMessageId: ctx.message.message_id, telegramTopicId: topicId, outgoing: true };
         messageLinks.add(link);
@@ -4814,7 +4853,7 @@ export function wireBridge({
         const f = fileFields[tooBigKey]!;
         const name = f.file_name ?? (tooBigKey === 'video_note' ? 'video_note.mp4' : tooBigKey === 'voice' ? 'voice.ogg' : 'file');
         void bigFiles
-          .offerUpload({ maxChatId: mapping.maxChatId, topicId, telegramMessageId: ctx.message.message_id, caption: caption || undefined, name, size: f.file_size! })
+          .offerUpload({ maxChatId: mapping.maxChatId, topicId, telegramMessageId: ctx.message.message_id, caption: caption || undefined, captionElements, name, size: f.file_size! })
           .catch((err) => logger.error('Offering an upload link failed', err));
         return;
       }
@@ -4875,7 +4914,7 @@ export function wireBridge({
 
       let sent: Awaited<ReturnType<typeof max.sendMessage>>;
       try {
-        sent = await max.sendMessage(mapping.maxChatId, caption, [attach], replyLink);
+        sent = await max.sendMessage(mapping.maxChatId, caption, [attach], replyLink, captionElements);
       } catch (err) {
         if (nativeStickerId == null || !sticker) throw err;
         // MAX would not take the sticker (a remembered one it has since dropped, a rule that changed):
@@ -4885,7 +4924,7 @@ export function wireBridge({
         nativeStickerId = undefined;
         await max.waitForLogin(MAX_RECONNECT_WAIT_MS);
         attach = await uploadTelegramAttachmentToMax(bot, max, sticker.file_id, 'photo');
-        sent = await max.sendMessage(mapping.maxChatId, caption, [attach], replyLink);
+        sent = await max.sendMessage(mapping.maxChatId, caption, [attach], replyLink, captionElements);
       }
       const { cid, messageId, time } = sent;
       // A sticker made for this send sits in the account's «недавние» now — out it goes, or every
@@ -4940,10 +4979,10 @@ export function wireBridge({
     const accountId = getMyAccountId();
     try {
       let outcome: EditOutcome = accountId == null ? 'unlinked' : await outgoingEdits.relay(accountId, mapping.maxChatId, edited,
-        async (chatId, id, text, attachments) => {
+        async (chatId, id, text, attachments, elements) => {
           if (wiping || generation !== editGeneration) throw new Error('the topics were wiped');
           if (getMyAccountId() !== accountId) throw new Error('the MAX account changed');
-          await max.editMessage(chatId, id, text, attachments);
+          await max.editMessage(chatId, id, text, attachments, elements);
         });
       // Not editable by the saved index (sent before it existed, a text MAX got in pieces): a plain
       // text edit still goes by this run's links, as before 1.4.10.
@@ -4958,13 +4997,13 @@ export function wireBridge({
     }
   });
 
-  async function relayTextEditFromMemory(maxChatId: unknown, edited: { message_id: number; text?: string; caption?: string }): Promise<EditOutcome> {
+  async function relayTextEditFromMemory(maxChatId: unknown, edited: { message_id: number; text?: string; entities?: MessageEntity[]; caption?: string }): Promise<EditOutcome> {
     const link = messageLinks.getByTelegram(edited.message_id);
     if (!link?.outgoing || link.telegramMessageId !== edited.message_id || String(link.maxChatId) !== String(maxChatId)) return 'unlinked';
     // A caption needs the attachment's upload handle, which only the saved index has.
     if (typeof edited.text !== 'string') return 'not-editable';
     if (edited.text.length > MAX_TEXT_LIMIT) return 'too-long';
-    await max.editMessage(maxChatId, link.maxMessageId, edited.text);
+    await max.editMessage(maxChatId, link.maxMessageId, edited.text, [], elementsForMax(edited.text, edited.entities));
     return 'edited';
   }
 

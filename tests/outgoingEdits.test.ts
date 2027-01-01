@@ -36,7 +36,7 @@ describe('Telegram edits after a bridge restart', () => {
     await saved('-100200', file, original);
     const request = vi.fn(async () => {});
     await new OutgoingEdits('-100200', file).relay(7, '-41', edited, request);
-    expect(request).toHaveBeenCalledExactlyOnceWith('-41', original.maxId, 'Новый текст', []);
+    expect(request).toHaveBeenCalledExactlyOnceWith('-41', original.maxId, 'Новый текст', [], []);
   });
 
   it('reuses the original attachment when editing or removing its caption after restart', async () => {

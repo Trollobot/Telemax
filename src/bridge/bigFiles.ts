@@ -3,7 +3,7 @@
  * goes by link — to the user a link instead of a file otherwise looks like a bug.
  */
 import { Markup, type Telegraf } from 'telegraf';
-import type { MaxClient } from '../max/client.js';
+import type { MaxClient, MaxElement } from '../max/client.js';
 import { maxFetchBig } from '../max/ca.js';
 import { createLogger } from '../logger.js';
 import { getMaxFileUrl, describeAttachment, NO_LINK_WHY, placeholderText, type DownloadContext, type MaxAttachment } from './attachments.js';
@@ -74,7 +74,7 @@ export interface BigFiles {
    * download (over 20 MB — `name`/`size` known, the user already waited for Telegram once) or
    * /file (nothing sent yet — the file goes up once, straight to the server).
    */
-  offerUpload(p: { maxChatId: string; topicId: number; telegramMessageId: number; caption?: string; name?: string; size?: number }): Promise<void>;
+  offerUpload(p: { maxChatId: string; topicId: number; telegramMessageId: number; caption?: string; captionElements?: MaxElement[]; name?: string; size?: number }): Promise<void>;
   /** MAX → Telegram: a FILE over the bot upload limit — save it and post a download link. */
   relayFromMax(att: MaxAttachment, ctx: DownloadContext, opts: SendOpts): Promise<SentMessage>;
   /** The panel's «📤 Загрузить файл»: an upload link into the server's own store, drawn in the panel message. */
@@ -109,14 +109,14 @@ export function createBigFiles({ bot, max, targetGroupId, fileShare, onSentToMax
    * after its upload (a 2.7 GB ISO: well over the 30 s guessed in uploadFileFromDiskToMax — live
    * 2026-10-09), so the send is retried for up to 15 minutes while MAX says exactly that.
    */
-  async function uploadAndSend(maxChatId: string, filePath: string, size: number, name: string, caption: string | undefined, onWaiting?: () => void) {
+  async function uploadAndSend(maxChatId: string, filePath: string, size: number, name: string, { caption, captionElements }: { caption?: string; captionElements?: MaxElement[] }, onWaiting?: () => void) {
     const attach = await uploadFileFromDiskToMax(max, filePath, size, name);
     const deadline = Date.now() + 15 * 60_000;
     let pause = 5000;
     let told = false;
     for (;;) {
       try {
-        return await max.sendMessage(maxChatId, caption ?? null, [attach]);
+        return await max.sendMessage(maxChatId, caption ?? null, [attach], undefined, captionElements);
       } catch (err) {
         if (!STILL_PROCESSING.test((err as Error).message ?? '') || Date.now() > deadline) throw err;
         if (!told) {
@@ -186,6 +186,7 @@ export function createBigFiles({ bot, max, targetGroupId, fileShare, onSentToMax
       topicId: p.topicId,
       telegramMessageId: fromTelegram ? p.telegramMessageId : prompt.message_id,
       caption: p.caption,
+      captionElements: p.captionElements,
       name: p.name ?? '',
       expectedSize: p.size ?? 0,
       promptMessageId: prompt.message_id,
@@ -247,7 +248,7 @@ export function createBigFiles({ bot, max, targetGroupId, fileShare, onSentToMax
     const label = `«${file.name}» (${formatBytes(file.size)})`;
     await edit(promptId, target.topicId, `⏳ Отправляю ${label} в MAX с сервера…`);
     try {
-      const sent = await uploadAndSend(target.maxChatId, fileShare.pathOf(file), file.size, file.name, undefined, () => {
+      const sent = await uploadAndSend(target.maxChatId, fileShare.pathOf(file), file.size, file.name, {}, () => {
         void edit(promptId, target.topicId, `⏳ Файл ${label} загружен в MAX — MAX его обрабатывает, это может занять несколько минут…`);
       });
       // Tied to this message like any /file send: deleting it (or 👎) deletes the file in MAX too.
@@ -361,7 +362,7 @@ export function createBigFiles({ bot, max, targetGroupId, fileShare, onSentToMax
     await edit(ticket.promptMessageId, ticket.topicId, `⏳ Файл ${label} получен — отправляю в MAX…`);
     let sent: Awaited<ReturnType<typeof uploadAndSend>>;
     try {
-      sent = await uploadAndSend(ticket.maxChatId, filePath, size, name, ticket.caption, () => {
+      sent = await uploadAndSend(ticket.maxChatId, filePath, size, name, ticket, () => {
         void edit(ticket.promptMessageId, ticket.topicId, `⏳ Файл ${label} загружен в MAX — MAX его обрабатывает, это может занять несколько минут…`);
       });
     } catch (err) {
@@ -461,7 +462,7 @@ export function createBigFiles({ bot, max, targetGroupId, fileShare, onSentToMax
     const label = `«${file.name}» (${formatBytes(file.size)})`;
     let sent: Awaited<ReturnType<typeof uploadAndSend>>;
     try {
-      sent = await uploadAndSend(file.target.maxChatId, fileShare.pathOf(file), file.size, file.name, file.target.caption);
+      sent = await uploadAndSend(file.target.maxChatId, fileShare.pathOf(file), file.size, file.name, file.target);
     } catch (err) {
       logger.error(`Sending the stored ${file.name} to MAX failed`, err);
       report('resend to MAX', err);

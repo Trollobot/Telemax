@@ -19,7 +19,7 @@ import { createLogger } from '../logger.js';
 import { networkFailureName } from './attachments.js';
 import { isConnectFailure } from './transient.js';
 import { getTelegramProxyAgent } from '../telegram/proxy.js';
-import { renderTgsToWebm, webpToPng } from './lottie.js';
+import { renderTgsToWebm, webpToStickerPng } from './lottie.js';
 import { parseEnvBool } from '../env.js';
 import { zipSingleFile } from './zip.js';
 
@@ -355,7 +355,7 @@ export async function uploadTelegramAttachmentToMax(
     return uploadVideoToMax(max, webm, 'sticker.webm', 'video/webm');
   }
 
-  if (kind === 'sticker_static') return uploadStickerToMax(max, await webpToPng(buffer));
+  if (kind === 'sticker_static') return uploadStickerToMax(max, await webpToStickerPng(buffer));
 
   let uploadBuffer = buffer;
   if (filename.endsWith('.tgs') && !(buffer[0] === 0x1f && buffer[1] === 0x8b)) {

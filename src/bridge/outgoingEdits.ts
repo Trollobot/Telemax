@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createLogger } from '../logger.js';
+import type { MessageEntity } from 'telegraf/types';
+import type { MaxElement } from '../max/client.js';
+import { elementsForMax } from './markup.js';
 import { MAX_TEXT_LIMIT } from './text.js';
 
 const logger = createLogger('outgoing-edits');
@@ -32,9 +35,11 @@ type Edit = EditableMedia & {
   message_id: number;
   message_thread_id?: number;
   text?: string;
+  entities?: MessageEntity[];
   caption?: string;
+  caption_entities?: MessageEntity[];
 };
-type EditRequest = (chatId: string, messageId: bigint, text: string, attachments: Record<string, unknown>[]) => Promise<void>;
+type EditRequest = (chatId: string, messageId: bigint, text: string, attachments: Record<string, unknown>[], elements: MaxElement[]) => Promise<void>;
 
 /**
  * What became of an edit: `edited` went to MAX; `unlinked` — the index has no such message (the
@@ -228,12 +233,12 @@ export class OutgoingEdits {
       if (editableMediaId(edit) !== link.mediaId) return 'media-replaced';
       const caption = edit.caption ?? '';
       if (caption.length > MAX_TEXT_LIMIT) return 'too-long';
-      await request(link.chatId, maxId, caption, [wireAttachment(link.attachment)]);
+      await request(link.chatId, maxId, caption, [wireAttachment(link.attachment)], elementsForMax(caption, edit.caption_entities));
       return 'edited';
     }
     if (typeof edit.text !== 'string' || editableMediaId(edit)) return 'not-editable';
     if (edit.text.length > MAX_TEXT_LIMIT) return 'too-long';
-    await request(link.chatId, maxId, edit.text, []);
+    await request(link.chatId, maxId, edit.text, [], elementsForMax(edit.text, edit.entities));
     return 'edited';
   }
 }

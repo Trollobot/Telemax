@@ -125,6 +125,6 @@ describe('Outgoing edit links at the bridge command entry points', () => {
     expect(fixture.logoutMax).toHaveBeenCalledOnce();
     expect(fixture.deleteForumTopic).not.toHaveBeenCalled();
     await new OutgoingEdits(groupId, indexPath).relay(7, mapping.maxChatId, edited, fixture.request);
-    expect(fixture.request).toHaveBeenCalledExactlyOnceWith(mapping.maxChatId, link.maxId, edited.text, []);
+    expect(fixture.request).toHaveBeenCalledExactlyOnceWith(mapping.maxChatId, link.maxId, edited.text, [], []);
   });
 });

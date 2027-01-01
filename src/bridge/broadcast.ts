@@ -3,13 +3,14 @@ import { Markup, type Context, type Telegraf } from 'telegraf';
 import type { ChatAdministratorRights, InlineKeyboardButton, Message, MessageEntity } from 'telegraf/types';
 import type { Broadcast, BroadcastStore } from '../store/broadcastStore.js';
 import { createLogger } from '../logger.js';
-import { splitTelegramText, truncateCodePoints, truncateUtf16, TELEGRAM_CAPTION_LIMIT, TELEGRAM_TEXT_LIMIT } from './text.js';
+import { cutEntities, shiftEntities, textExtra, withFormatting } from './markup.js';
+import { splitTextRanges, truncateCodePoints, truncateUtf16, TELEGRAM_CAPTION_LIMIT, TELEGRAM_TEXT_LIMIT } from './text.js';
 import { withFloodRetry } from './transient.js';
 
 // «Трансляция»: new messages of one MAX chat copied into any number of Telegram groups or channels,
 // for people without MAX (asked for via the bug-report bot, 2026-10-12). One-way: what readers
-// write there goes nowhere. Text is sent anew (the topic's text is plain — no entities to keep) so
-// «🧑 Вы:» can name the owner; attachments are copied from the topic (copyMessage), never re-uploaded.
+// write there goes nowhere. Text is sent anew, with its formatting, so «🧑 Вы:» can name the owner;
+// attachments are copied from the topic (copyMessage), never re-uploaded.
 // Edits and deletions follow while the bridge runs (the copy map is in memory, like the topic's).
 
 const logger = createLogger('broadcast');
@@ -22,6 +23,8 @@ export interface IncomingCopy {
   time: number;
   /** The text as the topic shows it («🧑 Вы:» / «👤 Имя:» first); undefined for media only. */
   text?: string;
+  /** The text's formatting, as the topic shows it. */
+  entities?: MessageEntity[];
   /** Topic messages copied as they are: the attachments (not the text pieces, not a lone keyboard). */
   mediaIds: number[];
   /** A reply the topic shows natively — the quoted MAX message and its text. */
@@ -48,8 +51,8 @@ export interface Broadcasts {
   copyIncoming(c: IncomingCopy): void;
   /** The owner wrote in the topic from Telegram and it went to MAX. */
   copyOwner(maxChatId: string, maxMessageId: unknown, time: number, msg: Message, quote?: { maxMessageId: unknown; text: string }, lead?: string): void;
-  /** MAX edited a message — `marked` is the topic's new text (edit marker included). */
-  copyEdit(maxChatId: string, maxMessageId: unknown, marked: string): void;
+  /** MAX edited a message — `marked` is the topic's new text (edit marker included), `entities` its formatting. */
+  copyEdit(maxChatId: string, maxMessageId: unknown, marked: string, entities?: MessageEntity[]): void;
   /** MAX deleted a message. */
   copyDelete(maxChatId: string, maxMessageId: unknown): void;
   /** True for a chat that receives a broadcast — the bridge leaves its updates alone. */
@@ -76,13 +79,13 @@ export function withQuote(text: string | undefined, quoted: string): string {
   const snippet = quoted ? `«${truncateCodePoints(quoted, 80, '…')}»` : 'сообщение';
   const line = `↩️ В ответ на ${snippet}:`;
   if (!text) return line;
-  const author = /^(?:🧑|👤) [^\n]*:\n/.exec(text);
-  return author ? `${author[0]}${line}\n${text.slice(author[0].length)}` : `${line}\n${text}`;
+  const at = authorLineEnd(text);
+  return `${text.slice(0, at)}${line}\n${text.slice(at)}`;
 }
 
-/** Entities of a text that got `by` UTF-16 units put in front of it. */
-export function shiftEntities(entities: MessageEntity[] | undefined, by: number): MessageEntity[] | undefined {
-  return entities?.map((e) => ({ ...e, offset: e.offset + by }));
+/** Where the text goes on after its author line; 0 when it has none. */
+function authorLineEnd(text: string): number {
+  return /^(?:🧑|👤) [^\n]*:\n/.exec(text)?.[0].length ?? 0;
 }
 
 /** Telegram says the bot can't post there any more: kicked, left, demoted, the chat gone. */
@@ -280,11 +283,19 @@ export function createBroadcasts(deps: BroadcastDeps): Broadcasts {
       let anchor: number | undefined;
       try {
         let text = c.text != null ? readerText(c.text, await deps.ownerName()) : undefined;
+        let entities = shiftEntities(c.entities, (text?.length ?? 0) - (c.text?.length ?? 0));
         const reply = replyTo(b, c.maxChatId, c.quote);
-        if (c.quote && !reply) text = withQuote(text, c.quote.text);
+        if (c.quote && !reply) {
+          const before = text ?? '';
+          text = withQuote(text, c.quote.text);
+          entities = shiftEntities(entities, text.length - before.length, authorLineEnd(before));
+        }
         if (text?.trim()) {
-          for (const [i, piece] of splitTelegramText(text).entries()) {
-            const m = await withFloodRetry(() => bot.telegram.sendMessage(b.targetChatId, piece, i === 0 ? replyExtra(reply) : {}));
+          for (const [i, { start, end }] of splitTextRanges(text).entries()) {
+            const piece = text.slice(start, end);
+            const m = await withFormatting(cutEntities(entities, start, end), (e) =>
+              withFloodRetry(() => bot.telegram.sendMessage(b.targetChatId, piece, { ...(i === 0 ? replyExtra(reply) : {}), ...textExtra(piece, e) })),
+            );
             ids.push(m.message_id);
             anchor ??= m.message_id;
           }
@@ -349,13 +360,14 @@ export function createBroadcasts(deps: BroadcastDeps): Broadcasts {
     });
   }
 
-  function copyEdit(maxChatId: string, maxMessageId: unknown, marked: string): void {
+  function copyEdit(maxChatId: string, maxMessageId: unknown, marked: string, entities?: MessageEntity[]): void {
     for (const link of copies.get(keyOf(maxChatId, maxMessageId)) ?? []) {
       if (link.anchor == null) continue;
       enqueue(link.broadcastId, async () => {
         let text = readerText(marked, await deps.ownerName());
+        const shifted = shiftEntities(entities, text.length - marked.length);
         if (text.length > TELEGRAM_TEXT_LIMIT) text = `${truncateUtf16(text, TELEGRAM_TEXT_LIMIT - 1)}…`;
-        await bot.telegram.editMessageText(link.targetChatId, link.anchor, undefined, text).catch((err) => {
+        await withFormatting(cutEntities(shifted, 0, text.length), (e) => bot.telegram.editMessageText(link.targetChatId, link.anchor, undefined, text, textExtra(text, e))).catch((err) => {
           if (!/not modified/i.test((err as Error).message)) logger.error(`Broadcast ${link.broadcastId}: edit of MAX message ${String(maxMessageId)} failed`, err);
         });
       });

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Telegraf } from 'telegraf';
 import type { Message } from 'telegraf/types';
-import { addLinks, broadcastCard, createBroadcasts, isGoneError, readerText, shiftEntities, withQuote } from '../src/bridge/broadcast.js';
+import { addLinks, broadcastCard, createBroadcasts, isGoneError, readerText, withQuote } from '../src/bridge/broadcast.js';
+import { shiftEntities } from '../src/bridge/markup.js';
 import { BroadcastStore, type Broadcast } from '../src/store/broadcastStore.js';
 
 const tempStore = async () => new BroadcastStore(path.join(await mkdtemp(path.join(tmpdir(), 'tlmx-bc-')), 'broadcasts.json'));
@@ -157,7 +158,7 @@ describe('copying into broadcasts', () => {
     await vi.waitFor(async () => expect((await store.get('b1'))!.cursor).toBe(3000));
     expect(bot.telegram.sendMessage.mock.calls[1]![2]).toEqual({ reply_parameters: { message_id: 1, allow_sending_without_reply: true } });
     bc.copyEdit('100', 8, '✏️ (12:05) 🧑 Вы:\nи тебе!');
-    await vi.waitFor(() => expect(bot.telegram.editMessageText).toHaveBeenCalledWith(-500, 2, undefined, '✏️ (12:05) 🧑 Сергей:\nи тебе!'));
+    await vi.waitFor(() => expect(bot.telegram.editMessageText).toHaveBeenCalledWith(-500, 2, undefined, '✏️ (12:05) 🧑 Сергей:\nи тебе!', {}));
     bc.copyDelete('100', 7);
     await vi.waitFor(() => expect(bot.telegram.deleteMessages).toHaveBeenCalledWith(-500, [1]));
   });
@@ -166,6 +167,30 @@ describe('copying into broadcasts', () => {
     const { bot, bc } = await setup(broadcast());
     bc.copyIncoming({ maxChatId: '100', maxMessageId: 9, time: 2000, text: '👤 Петя:\nда', mediaIds: [], quote: { maxMessageId: 1, text: 'идёшь?' } });
     await vi.waitFor(() => expect(bot.telegram.sendMessage).toHaveBeenCalledWith(-500, '👤 Петя:\n↩️ В ответ на «идёшь?»:\nда', {}));
+  });
+
+  it('keeps the formatting on its words under the owner name, a quote line and an edit mark', async () => {
+    const { store, bot, bc } = await setup(broadcast());
+    const at = (text: string, word: string) => ({ offset: text.indexOf(word), length: word.length });
+    const text = '🧑 Вы:\nчитай тут';
+    bc.copyIncoming({ maxChatId: '100', maxMessageId: 8, time: 2000, text, entities: [{ type: 'bold', ...at(text, 'тут') }], mediaIds: [], quote: { maxMessageId: 1, text: 'где?' } });
+    await vi.waitFor(async () => expect((await store.get('b1'))!.cursor).toBe(2000));
+    const [, copied, extra] = bot.telegram.sendMessage.mock.calls[0]!;
+    expect(copied).toBe('🧑 Сергей:\n↩️ В ответ на «где?»:\nчитай тут');
+    expect(extra).toEqual({ entities: [{ type: 'bold', ...at(copied, 'тут') }] });
+    const marked = '✏️ (12:05) 🧑 Вы:\nчитай там';
+    bc.copyEdit('100', 8, marked, [{ type: 'italic', ...at(marked, 'там') }]);
+    const shown = '✏️ (12:05) 🧑 Сергей:\nчитай там';
+    await vi.waitFor(() => expect(bot.telegram.editMessageText).toHaveBeenCalledWith(-500, 1, undefined, shown, { entities: [{ type: 'italic', ...at(shown, 'там') }] }));
+  });
+
+  it('a quote line put under the message’s own first line leaves that line’s formatting alone', async () => {
+    const { bot, bc } = await setup(broadcast());
+    const text = '👤 Контакт:\nИван';
+    bc.copyIncoming({ maxChatId: '100', maxMessageId: 8, time: 2000, text, entities: [{ type: 'bold', offset: 3, length: 7 }, { type: 'italic', offset: 12, length: 4 }], mediaIds: [], quote: { maxMessageId: 1, text: 'кто?' } });
+    await vi.waitFor(() => expect(bot.telegram.sendMessage).toHaveBeenCalledOnce());
+    const [, copied, extra] = bot.telegram.sendMessage.mock.calls[0]! as [unknown, string, { entities: Array<{ offset: number; length: number }> }];
+    expect(extra.entities.map((e) => copied.slice(e.offset, e.offset + e.length))).toEqual(['Контакт', 'Иван']);
   });
 
   it('stops a broadcast whose place is gone and says so in the topic', async () => {
